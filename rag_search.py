@@ -115,9 +115,8 @@ def _get_embedder():
     if _EMBEDDER is None:
         try:
             from importlib.util import spec_from_file_location, module_from_spec
-            p = os.path.join(os.path.dirname(HERE), 'local_embedder.py')
-            if not os.path.exists(p):
-                p = os.path.join(HERE, '..', 'local_embedder.py')
+            # 同目录的 local_embedder.py
+            p = os.path.join(HERE, 'local_embedder.py')
             spec = spec_from_file_location('le', os.path.abspath(p))
             m = module_from_spec(spec)
             spec.loader.exec_module(m)

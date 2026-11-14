@@ -2,10 +2,14 @@
 rag.db
 rag.db-wal
 rag.db-shm
+install-state.json
 *.log
 *.err
 __pycache__/
 *.pyc
+
+# 模型（数百 MB，按需下载）
+models/
 
 # 测试产出
 correctness-*.json

@@ -56,6 +56,7 @@ import proxy_config as CFG  # noqa: E402
 import rag_store as RS  # noqa: E402
 import rag_search as RG  # noqa: E402
 import core_tools as CT  # noqa: E402
+import install as INST  # noqa: E402
 
 # 数据目录与配置模块保持一致
 GLASSBOX_HOME = CFG.GLASSBOX_HOME
@@ -578,6 +579,8 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif p in ('/admin', '/v1/admin'):
             self.serve_admin()
+        elif p == '/admin/env':
+            self.handle_env_check()
         elif p in ('/v1/rag/search', '/rag/search'):
             self.handle_rag_search()
         elif p in ('/v1/rag/ask', '/rag/ask'):
@@ -604,6 +607,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/restart':
             self.handle_restart()
+            return
+        if p == '/admin/env':
+            self.handle_env_action(raw)
             return
         if p in ('/v1/rag/search', '/rag/search'):
             self.handle_rag_search(raw)
@@ -778,6 +784,51 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── 环境安装（检查 / 装依赖 / 下模型）──
+    def handle_env_check(self):
+        """GET /admin/env —— 返回环境状态。"""
+        try:
+            r = INST.check_all()
+            self.send_json(200, r)
+        except Exception as e:
+            self.send_json(500, {'error': {'message': str(e)}})
+
+    def handle_env_action(self, raw):
+        """POST /admin/env {action, url} —— 执行安装动作。"""
+        try:
+            prm = json.loads(raw.decode('utf-8')) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prm = {}
+
+        action = str(prm.get('action') or '')
+        url = prm.get('url') or None
+
+        if action == 'install':
+            log('开始安装 Python 依赖…')
+            ok, logs = INST.install_deps()
+            log(f'依赖安装{"成功" if ok else "失败"}')
+            self.send_json(200, {'ok': ok, 'action': 'install', 'logs': logs,
+                                 'env': INST.check_all()})
+            return
+
+        if action == 'download':
+            log(f'开始下载模型（源: {url or INST.DEFAULT_MODEL_URL}）…')
+            ok, logs = INST.download_model(url)
+            log(f'模型下载{"完成" if ok else "未完成"}')
+            self.send_json(200, {'ok': ok, 'action': 'download', 'logs': logs,
+                                 'env': INST.check_all()})
+            return
+
+        if action == 'verify':
+            ok, msg = INST.verify()
+            log(f'安装验证: {msg}')
+            self.send_json(200, {'ok': ok, 'action': 'verify',
+                                 'message': msg, 'env': INST.check_all()})
+            return
+
+        self.send_json(400, {'error': {
+            'message': f'未知动作 {action}，支持 install / download / verify'}})
 
     # ── 重启（自重启子进程后退出）──
     def handle_restart(self):
@@ -1296,6 +1347,23 @@ button:hover{background:#2ea043}
 #msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
 .ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
 .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+/* 环境状态条 */
+#envBar{margin:16px 0;padding:14px;border-radius:6px;border:1px solid #30363d;
+  background:#161b22;font-size:13px}
+#envBar.ok{border-color:#238636;background:#0d1a0d}
+#envBar.warn{border-color:#9e6a03;background:#1a1500}
+#envBar .row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+#envBar .status{flex:1;min-width:200px}
+#envBar .badge{display:inline-block;padding:2px 8px;border-radius:10px;
+  font-size:11px;margin-right:6px}
+.badge-ok{background:#23863633;color:#3fb950}
+.badge-no{background:#f8514933;color:#f85149}
+#envLogs{margin-top:10px;font-family:ui-monospace,monospace;font-size:11px;
+  color:#8b949e;max-height:140px;overflow-y:auto;background:#0d1117;
+  padding:8px;border-radius:4px;display:none;white-space:pre-wrap}
+#envProgress{margin-top:8px;font-size:12px;color:#58a6ff;display:none}
+button.env-btn{padding:7px 14px;font-size:12px;background:#1f6feb;margin:0}
+button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 /* 重启确认弹窗 */
 #restartDlg{display:none;position:fixed;inset:0;background:#00000099;z-index:1000;
   align-items:center;justify-content:center;backdrop-filter:blur(2px)}
@@ -1318,6 +1386,23 @@ button:hover{background:#2ea043}
 <div class="sub" style="margin-top:-12px">
   客户端模型别名：<code style="background:#161b22;padding:2px 6px;border-radius:3px;color:#79c0ff">aspnmy/glassbox-20261114</code>
   <span style="color:#484f58">（日期即版本号，与业务流程无关）</span>
+</div>
+
+<div id="envBar" class="warn">
+  <div class="row">
+    <div class="status" id="envStatus">正在检查环境…</div>
+    <button class="env-btn" id="btnInstall" onclick="envAction('install')" style="display:none">安装依赖</button>
+    <button class="env-btn" id="btnDownload" onclick="envAction('download')" style="display:none">下载模型</button>
+    <button class="env-btn" id="btnVerify" onclick="envAction('verify')" style="display:none">验证安装</button>
+  </div>
+  <div id="envProgress"></div>
+  <div id="envLogs"></div>
+</div>
+
+<div id="envUrlBox" style="display:none;margin:10px 0">
+  <label>模型下载地址 <span class="en">modelUrl</span></label>
+  <input id="envUrl" placeholder="留空用默认 HuggingFace 源；可填内网镜像或 file:// 路径">
+  <div class="hint">约 596 MB。内网环境建议填本地镜像地址，或先把模型放到本地再用 file:// 引用</div>
 </div>
 
 <h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
@@ -1553,6 +1638,93 @@ button:hover{background:#2ea043}
 
 <script>
 function $(id){return document.getElementById(id)}
+// ── 环境安装 ──
+async function loadEnv(){
+  try{
+    const r = await fetch('/admin/env');
+    const d = await r.json();
+    renderEnv(d);
+  }catch(e){
+    $('envStatus').textContent = '环境检查失败: ' + e.message;
+  }
+}
+
+function renderEnv(d){
+  const bar = $('envBar');
+  const depsOk = d.depsOk;
+  const modelOk = d.model && d.model.complete;
+
+  bar.className = (depsOk && modelOk) ? 'ok' : 'warn';
+
+  let html = '';
+  // 依赖
+  html += '<span class="badge ' + (depsOk?'badge-ok':'badge-no') + '">'
+       + (depsOk ? '✓ 依赖就绪' : '✗ 依赖缺失') + '</span>';
+  // 模型
+  html += '<span class="badge ' + (modelOk?'badge-ok':'badge-no') + '">'
+       + (modelOk ? '✓ 模型就绪' : '✗ 模型缺失') + '</span>';
+  if(modelOk){
+    const mb = (d.model.totalBytes/1048576).toFixed(0);
+    html += '<span style="color:#6e7681">(' + mb + ' MB)</span>';
+  }
+  $('envStatus').innerHTML = html;
+
+  // 按钮显隐
+  $('btnInstall').style.display  = depsOk ? 'none' : 'inline-block';
+  $('btnDownload').style.display = modelOk ? 'none' : 'inline-block';
+  $('btnVerify').style.display   = (depsOk && modelOk) ? 'inline-block' : 'none';
+
+  // 下载地址输入框（模型缺失时显示）
+  $('envUrlBox').style.display = modelOk ? 'none' : 'block';
+  if(!modelOk && d.defaultUrl && !$('envUrl').placeholder.includes('http')){
+    $('envUrl').placeholder = '默认: ' + d.defaultUrl;
+  }
+}
+
+async function envAction(action){
+  const logs = $('envLogs');
+  const prog = $('envProgress');
+  const btns = ['btnInstall','btnDownload','btnVerify'];
+
+  btns.forEach(id => { const b=$(id); if(b) b.disabled = true; });
+  logs.style.display='block';
+  logs.textContent='';
+  prog.style.display='block';
+
+  const labels = {install:'安装依赖中…', download:'下载模型中…', verify:'验证中…'};
+  prog.textContent = labels[action] || '处理中…';
+
+  const body = {action};
+  if(action==='download'){
+    const u = $('envUrl').value.trim();
+    if(u) body.url = u;
+  }
+
+  try{
+    const r = await fetch('/admin/env', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const d = await r.json();
+
+    if(d.logs){
+      logs.textContent = d.logs.join('\n');
+      logs.scrollTop = logs.scrollHeight;
+    }
+    if(d.message){
+      logs.textContent += (logs.textContent?'\n':'') + d.message;
+    }
+
+    prog.textContent = d.ok ? '完成 ✓' : '未完成，请查看日志';
+    prog.style.color = d.ok ? '#3fb950' : '#f85149';
+
+    if(d.env) renderEnv(d.env);
+  }catch(e){
+    prog.textContent = '请求失败: ' + e.message;
+    prog.style.color = '#f85149';
+  }finally{
+    btns.forEach(id => { const b=$(id); if(b) b.disabled = false; });
+  }
+}
+
 function toggleSys(){
   const m=$('g_sysmode').value;
   $('g_sysprompt').disabled = (m!=='replace');
@@ -1615,6 +1787,7 @@ async function load(){
   $('g_dmax').value=g.maxLifetimeSec||2592000;
 
   toggleSys(); toggleHmode();
+  loadEnv();
 }
 async function save(){
   let biz={};
