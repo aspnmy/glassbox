@@ -1,0 +1,1616 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""本地治理代理 —— 客户端眼中的「模型端点」，内部完成全部治理。
+
+架构（2026-11-14 修正）
+======================
+客户端把本代理当模型：
+
+    baseURL = http://127.0.0.1:8788/v1
+    apiKey  = 任意
+
+**工作模型由代理配置面板决定，不看客户端的 model 字段。**
+
+完整流程
+========
+  ① 解析请求（忽略客户端 model 字段）
+  ② 并行双分支
+     A. 工具评分：分片 → 并发调【评分模型】→ 收 0-100 分
+     B. 历史量化：hash 寻址 → 本地 SQLite → 本地向量 → 摘要索引表
+  ③ 规则式组装：筛工具 + 换历史为摘要 + 造提示词（无模型）
+  ④ 提交【工作模型】（配置面板指定）
+  ⑤ 响应透传
+
+配置面板
+========
+  http://127.0.0.1:8788/admin
+
+用法
+====
+  python governance-proxy.py                    # 默认 8788
+  python governance-proxy.py --port 8789
+  python governance-proxy.py --config <path>
+  python governance-proxy.py --dry-run          # 只治理不转发
+"""
+import argparse
+import copy
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import proxy_config as CFG  # noqa: E402
+import rag_store as RS  # noqa: E402
+import rag_search as RG  # noqa: E402
+import core_tools as CT  # noqa: E402
+
+# 数据目录与配置模块保持一致
+GLASSBOX_HOME = CFG.GLASSBOX_HOME
+ARCHIVE = os.path.join(GLASSBOX_HOME, 'proxy-events.jsonl')
+
+# ── 业务域定义（顺序重要：具体在前，core 在后）───────────
+DOMAIN_PREFIX = {
+    'reverse': ['mcp__rea__'],
+    'voice': ['mcp__voice__', 'voice_'],
+    'desktop': ['desktop_', 'mcp__vision__'],
+    'memory': ['kb_', 'local_rag', 'index_table'],
+    'token': ['mcp__agent-token-api__'],
+    'gis': ['mcp__misakanet__'],
+    'plugin': ['plugin_', 'cordis_'],
+    'core': ['read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'todo_write',
+             'ask_user_question', 'job_', 'schedule_', 'present',
+             'working_directory', 'get_goal', 'create_goal', 'update_goal',
+             'create_worktree', 'skill', 'load_workspace_dependencies',
+             'subagent', 'subagent_fork', 'workflow', 'team_task',
+             'spawn_teammate', 'send_message', 'list_agents',
+             'list_subagent_models', 'wait_agent', 'interrupt_agent'],
+}
+
+PRESET_BIZ = {
+    'general': ['core', 'memory', 'token'],
+    'coding':  ['core', 'memory', 'token', 'gis'],
+    'ops':     ['core', 'memory', 'token'],
+    'memory':  ['core', 'memory', 'token'],
+    'reverse': ['core', 'reverse'],
+    'all':     list(DOMAIN_PREFIX.keys()),
+}
+
+# ── 项目标识 ─────────────────────────────────────────────
+# 版本号从仓库根的 ver 文件读取（单行，内容即 BUILD_DATE）。
+# 模型别名 = aspnmy/glassbox-<BUILD_DATE>，客户端配置这个即可，
+# 代理内部会忽略它，改用配置面板里的工作模型。
+GLASSBOX_NAME = 'GlassBox'
+GLASSBOX_DESC = '提示词透明盒 · 端侧治理微型网关'
+VER_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'ver')
+DEFAULT_BUILD_DATE = '20261114'
+
+
+def read_build_date():
+    """读 ver 文件；缺失或非法则回退默认值。"""
+    try:
+        with io.open(VER_FILE, encoding='utf-8') as fh:
+            v = fh.read().strip()
+        if v and len(v) <= 32 and v.isdigit():
+            return v
+    except (OSError, UnicodeDecodeError):
+        pass
+    return DEFAULT_BUILD_DATE
+
+
+BUILD_DATE = read_build_date()
+GLASSBOX_ALIAS = f'aspnmy/glassbox-{BUILD_DATE}'
+
+STATS = {
+    'requests': 0, 'toolsBefore': 0, 'toolsAfter': 0,
+    'bytesBefore': 0, 'bytesAfter': 0,
+    'scoringCalls': 0, 'scoringMs': 0,
+    'errors': 0, 'started': time.time(),
+}
+LOCK = threading.Lock()
+
+# 评分缓存：key = hash(工具名集合 + 任务关键词) → {scores, at}
+SCORE_CACHE = {}
+CACHE_LOCK = threading.Lock()
+
+
+def log(msg):
+    print(f'[{datetime.now().strftime("%H:%M:%S")}] {msg}', flush=True)
+
+
+def biz_of(name):
+    n = str(name or '').lower()
+    for slug, prefixes in DOMAIN_PREFIX.items():
+        for p in prefixes:
+            lp = p.lower()
+            if n == lp:
+                return slug
+            if lp.endswith('_') and n.startswith(lp):
+                return slug
+            if n.startswith(lp) and (len(n) == len(lp) or n[len(lp)] in '_'):
+                return slug
+    return 'other'
+
+
+def first_sentence(desc, maxlen):
+    if not desc:
+        return ''
+    d = str(desc).strip()
+    parts = re.split(r'(?<=[。！？.!?])\s|\n', d, maxsplit=1)
+    s = (parts[0] if parts else d).strip()
+    return s if len(s) <= maxlen else s[:maxlen] + '…'
+
+
+# ── 会话指纹（代理无法直接拿到 sessionId，从消息推断）─────
+_SESSION_STABLE_PAT = re.compile(
+    r'(Time sampled[^\n]*|今天的日期[^\n]*|currentDate[^\n]*'
+    r'|\b1[6-9]\d{11}\b|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-'
+    r'[0-9a-f]{4}-[0-9a-f]{12})', re.I)
+
+
+def _stable(text):
+    """去掉动态部分，保留稳定骨架。"""
+    return _SESSION_STABLE_PAT.sub('<x>', str(text or ''))
+
+
+def session_fingerprint(messages):
+    """推断会话指纹。
+
+    **只用 system 骨架**，不看 user 消息 —— 因为同一客户端的连续对话，
+    system 提示词稳定，而 user 首问各不相同。
+
+    实测教训：早先用「system + 首条 user」导致同会话的两轮被判成
+    两个不同会话，存进去的历史查不到。
+
+    依据：
+      · 第一条 system 的稳定骨架（去掉时间戳/uuid/动态上下文）
+      · 若没有 system，退化为 "anon"（所有无 system 请求共用一个库）
+    """
+    if not isinstance(messages, list):
+        return 'anon'
+
+    sys_part = ''
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get('role') != 'system':
+            continue
+        c = m.get('content')
+        text = c if isinstance(c, str) else ''
+        if not text and isinstance(c, list):
+            text = ' '.join(p.get('text', '') for p in c
+                            if isinstance(p, dict) and p.get('text'))
+        if text:
+            sys_part = _stable(text)[:3000]
+            break
+
+    if not sys_part:
+        return 'anon'
+
+    return 'fp-' + hashlib.sha256(
+        sys_part.encode('utf-8', 'replace')).hexdigest()[:16]
+
+
+# ── 用户任务提取 ─────────────────────────────────────────
+def user_text_of(messages):
+    if not isinstance(messages, list):
+        return ''
+    for m in reversed(messages):
+        if not isinstance(m, dict):
+            continue
+        if m.get('role') != 'user':
+            continue
+        c = m.get('content')
+        if isinstance(c, str):
+            return c
+        if isinstance(c, list):
+            parts = [p.get('text', '') for p in c
+                     if isinstance(p, dict) and p.get('text')]
+            if parts:
+                return '\n'.join(parts)
+    return ''
+
+
+# ── 评分：分片 + 并发 ────────────────────────────────────
+def _post_json(url, sk, body, timeout):
+    data = json.dumps(body, ensure_ascii=False).encode('utf-8')
+    req = urllib.request.Request(
+        url.rstrip('/') + '/chat/completions', data=data, method='POST',
+        headers={'Content-Type': 'application/json',
+                 **({'Authorization': 'Bearer ' + sk} if sk else {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode('utf-8', 'replace'))
+
+
+def _parse_scores(text, n):
+    """从模型回复解析分数数组。"""
+    nums = [int(x) for x in re.findall(r'\b\d{1,3}\b', text or '')
+            if 0 <= int(x) <= 100]
+    if len(nums) < max(1, int(n * 0.8)):
+        return None
+    return nums[:n]
+
+
+def score_chunk(cfg, task, chunk):
+    """给一片工具打分。chunk = [(name, desc)]，返回 {name: score}。"""
+    sc = cfg['scoring']
+    lines = [f'{i+1}. {n} - {d}' for i, (n, d) in enumerate(chunk)]
+    prompt = (
+        '任务：为每个工具打 0-100 分，表示它与用户任务的关联度。\n'
+        '规则：90+ 直接需要；60-89 可能有用；30-59 边缘；0-29 无关。\n'
+        f'输出：按顺序只给 {len(chunk)} 个数字，逗号分隔，不要其他内容。\n\n'
+        f'用户任务：{task[:1200]}\n\n工具：\n' + '\n'.join(lines))
+
+    body = {
+        'model': sc['model'],
+        'messages': [{'role': 'user', 'content': prompt}],
+        'max_tokens': min(1024, 48 + len(chunk) * 8),
+        'temperature': 0,
+        'stream': False,
+    }
+    r = _post_json(sc['url'], sc.get('sk'), body, sc['timeoutMs'] / 1000)
+    text = ((r.get('choices') or [{}])[0].get('message') or {}).get('content') or ''
+    nums = _parse_scores(text, len(chunk))
+    if nums is None:
+        raise ValueError(f'分数解析失败（{len(chunk)} 工具）')
+
+    out = {}
+    for i, (name, _d) in enumerate(chunk):
+        out[name] = nums[i] if i < len(nums) else 0
+    return out
+
+
+def score_tools(cfg, task, tools):
+    """分片并发打分。
+
+    返回 {name: score}；失败的工具不出现在结果里（调用方按 0 处理）。
+    """
+    sc = cfg['scoring']
+    if not sc.get('enabled') or not tools:
+        return {}
+
+    # 缓存键：工具名排序 + 任务前 200 字
+    names_key = hashlib.sha256(
+        '|'.join(sorted(t[0] for t in tools)).encode()).hexdigest()[:16]
+    task_key = hashlib.sha256(task[:200].encode()).hexdigest()[:8]
+    ck = names_key + ':' + task_key
+
+    ttl = int(cfg['governance'].get('cacheTtlSec', 3600))
+    now = int(time.time())
+
+    # 1) 内存缓存（最快）
+    with CACHE_LOCK:
+        hit = SCORE_CACHE.get(ck)
+        if hit and (now - hit['at']) < ttl:
+            log(f'评分缓存命中[内存]（{len(hit["scores"])} 工具）')
+            return dict(hit['scores'])
+
+    # 2) SQLite 缓存（跨重启）
+    try:
+        conn = RS.connect()
+        try:
+            RS.purge_expired(conn)
+            row = conn.execute(
+                'SELECT scores FROM score_cache WHERE cache_key=?', (ck,)).fetchone()
+            if row:
+                conn.execute(
+                    'UPDATE score_cache SET last_accessed=? WHERE cache_key=?',
+                    (now, ck))
+                conn.commit()
+                scores_db = json.loads(row[0])
+                log(f'评分缓存命中[SQLite]（{len(scores_db)} 工具）')
+                with CACHE_LOCK:
+                    SCORE_CACHE[ck] = {'scores': dict(scores_db), 'at': now}
+                return scores_db
+        finally:
+            conn.close()
+    except Exception as e:
+        log(f'SQLite 缓存读取失败（忽略）: {e}')
+
+    per = max(5, int(sc['maxPerChunk']))
+    conc = max(1, int(sc['concurrency']))
+    chunks = [tools[i:i + per] for i in range(0, len(tools), per)]
+
+    t0 = time.time()
+    scores = {}
+    failed = 0
+    with ThreadPoolExecutor(max_workers=conc) as ex:
+        futs = {ex.submit(score_chunk, cfg, task, c): i
+                for i, c in enumerate(chunks)}
+        for f in as_completed(futs):
+            try:
+                scores.update(f.result())
+            except Exception as e:
+                failed += 1
+                if failed <= 2:
+                    log(f'评分片失败: {e}')
+
+    ms = int((time.time() - t0) * 1000)
+    with STATS_LOCK_UPDATE() as s:
+        s['scoringCalls'] += len(chunks)
+        s['scoringMs'] += ms
+
+    log(f'评分完成 {len(tools)} 工具 / {len(chunks)} 片 / '
+        f'并发{conc} | {ms}ms | 失败{failed}片')
+
+    if scores and failed < len(chunks):
+        with CACHE_LOCK:
+            SCORE_CACHE[ck] = {'scores': dict(scores), 'at': now}
+            for k in [k for k, v in SCORE_CACHE.items()
+                      if now - v['at'] > ttl * 2]:
+                SCORE_CACHE.pop(k, None)
+        # 持久化到 SQLite
+        try:
+            conn = RS.connect()
+            try:
+                conn.execute(
+                    'INSERT OR REPLACE INTO score_cache'
+                    '(cache_key,scores,created_at,ttl_seconds,last_accessed,max_lifetime)'
+                    ' VALUES(?,?,?,?,?,?)',
+                    (ck, json.dumps(scores, ensure_ascii=False),
+                     now, ttl, now, ttl * 4))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as e:
+            log(f'SQLite 缓存写入失败（忽略）: {e}')
+
+    return scores
+
+
+class STATS_LOCK_UPDATE:
+    def __enter__(self):
+        LOCK.acquire()
+        return STATS
+
+    def __exit__(self, *a):
+        LOCK.release()
+        return False
+
+
+# ── 系统提示词治理 ───────────────────────────────────────
+# 核心：客户端注入的 system 提示词含大量品牌自述/运行时噪音，
+#       替换为固定提示词后：
+#         ① 大幅省 token（实测客户端可达 13 万单位）
+#         ② **前缀完全一致 → 工作模型前缀缓存命中率极高**
+
+def govern_system(messages, gov):
+    """治理 system / developer 消息。
+
+    三种模式：
+      replace  用配置的固定提示词整体替换（省 token 最多，缓存最好）
+      extract  只保留含安全关键词的片段（折中）
+      keep     不动
+
+    返回 (新 messages, 统计)
+    """
+    mode = gov.get('systemMode', 'keep')
+    if mode == 'keep' or not isinstance(messages, list):
+        return messages, None
+
+    sys_idx = [i for i, m in enumerate(messages)
+               if isinstance(m, dict) and m.get('role') in ('system', 'developer')]
+    if not sys_idx:
+        return messages, None
+
+    orig_units = sum(
+        len(json.dumps(messages[i], ensure_ascii=False)) for i in sys_idx)
+    orig_count = len(sys_idx)
+
+    if mode == 'replace':
+        fixed = gov.get('systemPrompt') or ''
+        if not fixed.strip():
+            return messages, None      # 未配置则不替换
+        # 每轮前缀完全一致 → 缓存命中
+        new_msgs = [m for i, m in enumerate(messages) if i not in set(sys_idx)]
+        new_msgs = [{'role': 'system', 'content': fixed}] + new_msgs
+        stat = {'mode': 'replace', 'from': orig_count, 'to': 1,
+                'origUnits': orig_units, 'newUnits': len(fixed)}
+        return new_msgs, stat
+
+    if mode == 'extract':
+        kws = [str(k).lower() for k in (gov.get('systemExtractKeep') or [])]
+        kept = []
+        for i in sys_idx:
+            m = messages[i]
+            c = m.get('content')
+            text = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+            low = text.lower()
+            if any(k in low for k in kws):
+                kept.append(m)
+        # 若一条都没留下来，保留第一条避免裸奔
+        if not kept:
+            kept = [messages[sys_idx[0]]]
+
+        # 截短（只保留命中关键词附近的段落）
+        trimmed = []
+        for m in kept:
+            c = m.get('content')
+            if isinstance(c, str) and len(c) > 2000:
+                lines = c.split('\n')
+                sel = [ln for ln in lines
+                       if any(k in ln.lower() for k in kws)]
+                txt = '\n'.join(sel)[:2000] if sel else c[:2000]
+                trimmed.append({**m, 'content': txt})
+            else:
+                trimmed.append(m)
+
+        new_msgs = trimmed + [m for i, m in enumerate(messages)
+                              if i not in set(sys_idx)]
+        new_units = sum(len(json.dumps(m, ensure_ascii=False)) for m in trimmed)
+        return new_msgs, {'mode': 'extract', 'from': orig_count,
+                          'to': len(trimmed), 'origUnits': orig_units,
+                          'newUnits': new_units}
+
+    return messages, None
+
+
+# ── 提示词治理 ───────────────────────────────────────────
+def clean_messages(messages, gov):
+    if gov.get('promptMode') == 'off' or not isinstance(messages, list):
+        return messages
+    pats = [re.compile(r'\n{4,}')]
+    seen = set()
+    out = []
+    for m in messages:
+        if not isinstance(m, dict):
+            out.append(m)
+            continue
+        c = m.get('content')
+        if not isinstance(c, str):
+            out.append(m)
+            continue
+        text = c
+        for p in pats:
+            text = p.sub('\n\n', text)
+        if m.get('role') == 'user':
+            key = text.strip()[:400]
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            mx = gov.get('maxUserChars', 12000)
+            if len(text) > mx:
+                head = int(mx * 0.75)
+                tail = mx - head - 30
+                text = (text[:head] + f'\n…[截断 {len(text)-head-tail} 字符]…\n'
+                        + text[-tail:])
+        out.append({**m, 'content': text} if text != c else m)
+    return out
+
+
+# ── 档案 ─────────────────────────────────────────────────
+def record(entry):
+    try:
+        os.makedirs(os.path.dirname(ARCHIVE), exist_ok=True)
+        with open(ARCHIVE, 'a', encoding='utf-8', newline='\n') as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
+
+
+# ── HTTP 代理 ────────────────────────────────────────────
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    dry_run = False
+
+    def log_message(self, *a):
+        pass
+
+    # ── 客户端接入鉴权（单一 SK）──
+    def check_client_sk(self):
+        """校验客户端携带的 SK。
+
+        规则：
+          · requireSk=false → 不校验（仅限本机）
+          · requireSk=true  → 必须带 Bearer <proxy.sk>
+        管理端点 /admin 与 /health 不受此限，避免配置错误锁死。
+        """
+        cfg = CFG.load()
+        px = cfg.get('proxy') or {}
+
+        # 管理/健康端点豁免
+        path = self.path.split('?', 1)[0]
+        if path.startswith('/admin') or path in ('/health', '/'):
+            return True
+
+        if not px.get('requireSk'):
+            return True
+
+        expect = str(px.get('sk') or '')
+        if not expect:
+            # requireSk=true 但没设 sk → 拒绝（配置错误，fail closed）
+            self.send_json(401, {'error': {
+                'message': '代理已开启鉴权但未配置 SK，请在 /admin 设置'}})
+            return False
+
+        auth = self.headers.get('authorization') or ''
+        token = ''
+        if auth.lower().startswith('bearer '):
+            token = auth[7:].strip()
+        if not token:
+            # 兼容 x-api-key 头（部分客户端用它）
+            token = (self.headers.get('x-api-key') or '').strip()
+
+        import hmac as _hmac
+        ok = _hmac.compare_digest(token, expect)
+        if not ok:
+            log(f'鉴权失败: 来自 {self.client_address[0]} 的请求')
+            self.send_json(401, {'error': {
+                'message': 'invalid api key',
+                'type': 'authentication_error'}})
+            return False
+        return True
+
+    # ── 路由 ──
+    def do_GET(self):
+        if not self.check_client_sk():
+            return
+        # 剥离 query string 后匹配路由
+        p = self.path.split('?', 1)[0].rstrip('/')
+        if p.endswith('/models'):
+            self.serve_models()
+        elif p in ('/v1/stats', '/stats'):
+            self.send_json(200, self.stats())
+        elif p in ('/health', '', '/v1'):
+            cfg = CFG.load()
+            ok, probs = CFG.validate(cfg)
+            self.send_json(200, {
+                'status': 'ok' if ok else 'config-invalid',
+                'name': GLASSBOX_NAME,
+                'alias': GLASSBOX_ALIAS,
+                'description': GLASSBOX_DESC,
+                'problems': probs,
+                'scoring': cfg['scoring']['model'],
+                'working': cfg['working']['model'],
+            })
+        elif p in ('/admin', '/v1/admin'):
+            self.serve_admin()
+        elif p in ('/v1/rag/search', '/rag/search'):
+            self.handle_rag_search()
+        elif p in ('/v1/rag/ask', '/rag/ask'):
+            self.handle_rag_ask()
+        elif p == '/admin/config':
+            cfg = CFG.load()
+            safe = copy.deepcopy(cfg)
+            for sec in ('proxy', 'scoring', 'working'):
+                if sec in safe and isinstance(safe[sec], dict):
+                    safe[sec]['sk'] = CFG.mask_sk(safe[sec].get('sk'))
+            self.send_json(200, safe)
+        else:
+            self.send_json(404, {'error': {'message': 'not found'}})
+
+    def do_POST(self):
+        if not self.check_client_sk():
+            return
+        p = self.path.split('?', 1)[0].rstrip('/')
+        n = int(self.headers.get('content-length') or 0)
+        raw = self.rfile.read(n) if n else b''
+
+        if p == '/admin/config':
+            self.handle_config_save(raw)
+            return
+        if p in ('/v1/rag/search', '/rag/search'):
+            self.handle_rag_search(raw)
+            return
+        if p in ('/v1/rag/ask', '/rag/ask'):
+            self.handle_rag_ask(raw)
+            return
+        if not p.endswith('/chat/completions'):
+            self.send_json(404, {'error': {'message': 'not found'}})
+            return
+        try:
+            body = json.loads(raw.decode('utf-8'))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send_json(400, {'error': {'message': f'bad json: {e}'}})
+            return
+        self.handle_chat(body)
+
+    # ── 主流程 ──
+    def handle_chat(self, body):
+        cfg = CFG.load()
+        ok, probs = CFG.validate(cfg)
+        if not ok:
+            self.send_json(500, {'error': {
+                'message': '代理配置无效: ' + '; '.join(probs)}})
+            return
+
+        t0 = time.time()
+        gov = cfg['governance']
+        orig_bytes = len(json.dumps(body, ensure_ascii=False))
+
+        messages = clean_messages(body.get('messages'), gov)
+
+        # ── 系统提示词治理（省 token + 保前缀缓存）──
+        sys_stat = None
+        messages, sys_stat = govern_system(messages, gov)
+        if sys_stat:
+            pct = ((sys_stat['origUnits'] - sys_stat['newUnits']) /
+                   max(sys_stat['origUnits'], 1) * 100)
+            log(f'系统提示词 {sys_stat["mode"]}: {sys_stat["from"]}→{sys_stat["to"]} 条 '
+                f'| {sys_stat["origUnits"]}→{sys_stat["newUnits"]} 单位 '
+                f'(省{pct:.1f}%)')
+
+        task = user_text_of(messages)
+
+        # ── 会话指纹 + 历史量化（会话隔离）──
+        sid = session_fingerprint(messages)
+        history_note = None
+        if gov.get('historyEnabled', True) and isinstance(messages, list):
+            try:
+                history_note = self.quantify_history(sid, messages, gov, task)
+                # 应用替换：历史 → 摘要索引表
+                if history_note and history_note.get('messages'):
+                    messages = history_note['messages']
+                    log(f'历史已替换：{len(messages)} 条消息 / '
+                        f'{history_note["newUnits"]} 单位')
+            except Exception as e:
+                log(f'历史量化失败（忽略）: {e}')
+
+        # ── 工具治理 ──
+        raw_tools = body.get('tools') or []
+        tools_out = raw_tools
+        n_before = n_after = 0
+        if raw_tools and gov.get('toolsMode') != 'off':
+            n_before = len(raw_tools)
+            # 提取 (name, desc) 供评分
+            named = []
+            for t in raw_tools:
+                fn = t.get('function') if isinstance(t.get('function'), dict) else t
+                nm = fn.get('name', '')
+                ds = first_sentence(fn.get('description'), gov.get('maxToolDesc', 180))
+                named.append((nm, ds))
+
+            # 业务预筛（可选）
+            allowed = set(PRESET_BIZ.get(gov.get('preset'), PRESET_BIZ['all']))
+            if gov.get('preset') != 'all':
+                named = [(n, d) for n, d in named if biz_of(n) in allowed]
+
+            # 评分
+            scores = score_tools(cfg, task, named) if task else {}
+            thr = cfg['scoring'].get('threshold', 80)
+
+            # 重建 kept（按 named 顺序，保证与评分对齐）
+            name2tool = {}
+            for t in raw_tools:
+                fn = t.get('function') if isinstance(t.get('function'), dict) else t
+                name2tool[fn.get('name', '')] = t
+
+            kept = []
+            for nm, ds in named:
+                orig = name2tool.get(nm)
+                if orig is None:
+                    continue
+                s = scores.get(nm)
+                is_core = biz_of(nm) == 'core'
+                # core 兜底；评分缺失（None）也保留，避免误杀
+                if is_core or s is None or s >= thr:
+                    fn = orig.get('function') if isinstance(orig.get('function'), dict) else orig
+                    # 压缩参数：保留参数名与类型，丢弃嵌套 desc/schema
+                    # 关键：不能清空 properties，否则模型无法传参
+                    src_params = fn.get('parameters') or {}
+                    src_props = src_params.get('properties') or {}
+                    src_req = set(src_params.get('required') or [])
+                    slim_props = {}
+                    for pk, pv in src_props.items():
+                        pt = pv.get('type') if isinstance(pv, dict) else 'string'
+                        slim_props[pk] = {'type': pt or 'string'}
+                    new_params = {'type': 'object', 'properties': slim_props}
+                    if src_req:
+                        new_params['required'] = [k for k in slim_props
+                                                  if k in src_req]
+                    kept.append({'type': 'function', 'function': {
+                        'name': nm,
+                        'description': ds,
+                        'parameters': new_params,
+                    }})
+            tools_out = kept
+            n_after = len(kept)
+
+        # ── 合并本组件核心工具 + 同步工具索引 ──
+        core_added = 0
+        if gov.get('coreToolsEnabled', True):
+            tools_out, core_added = CT.merge_into(tools_out)
+            out_tools = tools_out
+        else:
+            out_tools = tools_out
+
+        # 每次治理都同步工具索引（去重后入库）
+        try:
+            _tc = RS.connect()
+            try:
+                st = RS.sync_tool_registry(_tc, out_tools, source='client')
+                if n_before:
+                    RS.save_tool_scores(_tc, scores if 'scores' in dir() else {}, task)
+                log(f'工具索引同步: 新增{st["new"]} 更新{st["updated"]} '
+                    f'未变{st["unchanged"]}')
+            finally:
+                _tc.close()
+        except Exception as e:
+            log(f'工具索引同步失败（忽略）: {e}')
+
+        # 组装
+        out = dict(body)
+        out['messages'] = messages
+        if out_tools:
+            out['tools'] = out_tools
+        # ★ 用配置面板的工作模型，忽略客户端的 model
+        out['model'] = cfg['working']['model']
+
+        new_bytes = len(json.dumps(out, ensure_ascii=False))
+        elapsed = int((time.time() - t0) * 1000)
+
+        with STATS_LOCK_UPDATE() as s:
+            s['requests'] += 1
+            s['toolsBefore'] = n_before
+            s['toolsAfter'] = n_after
+            s['bytesBefore'] += orig_bytes
+            s['bytesAfter'] += new_bytes
+
+        log(f'工具 {n_before}→{n_after} | 字节 {orig_bytes}→{new_bytes} '
+            f'(省{(1-new_bytes/orig_bytes)*100 if orig_bytes else 0:.1f}%) '
+            f'| 组装 {elapsed}ms | 工作模型={cfg["working"]["model"]}')
+
+        record({'at': int(time.time() * 1000), 'ev': 'proxy',
+                'toolsBefore': n_before, 'toolsAfter': n_after,
+                'bytesBefore': orig_bytes, 'bytesAfter': new_bytes,
+                'ms': elapsed, 'workingModel': cfg['working']['model']})
+
+        if self.dry_run:
+            self.send_json(200, {'dryRun': True, 'meta': {
+                'toolsBefore': n_before, 'toolsAfter': n_after,
+                'bytesBefore': orig_bytes, 'bytesAfter': new_bytes}})
+            return
+
+        self.forward(cfg, out, session_id=sid)
+
+    # ── RAG 检索端点（对应 kb_search / kb_rag）──
+    def _rag_params(self, raw=None):
+        """从 query string 或 body 取参数。"""
+        import urllib.parse as up
+        params = {}
+        if '?' in self.path:
+            qs = up.parse_qs(self.path.split('?', 1)[1])
+            params.update({k: v[0] for k, v in qs.items()})
+        if raw:
+            try:
+                params.update(json.loads(raw.decode('utf-8')))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+        return params
+
+    def handle_rag_search(self, raw=None):
+        """kb_search 等价：返回最相关片段 + 来源。"""
+        prm = self._rag_params(raw)
+        sid = str(prm.get('session') or prm.get('session_id') or '')
+        query = str(prm.get('query') or prm.get('q') or '')
+        if not sid or not query:
+            self.send_json(400, {'error': {
+                'message': '需要 session 和 query 参数'}})
+            return
+
+        conn = RS.connect()
+        try:
+            RS.purge_expired(conn)
+            r = RG.search(
+                conn, sid, query,
+                top_k=int(prm.get('top_k') or 5),
+                mode=prm.get('mode') or 'hybrid',
+                snippet=int(prm.get('snippet') or 300))
+        finally:
+            conn.close()
+
+        log(f'RAG检索 [{sid[:12]}] "{query[:30]}" → '
+            f'{len(r.get("hits") or [])} 命中 / {r.get("ms")}ms')
+        self.send_json(200, r)
+
+    def handle_rag_ask(self, raw=None):
+        """kb_rag 等价：返回 evidence 集合供模型作答。"""
+        prm = self._rag_params(raw)
+        sid = str(prm.get('session') or prm.get('session_id') or '')
+        q = str(prm.get('query') or prm.get('question') or prm.get('q') or '')
+        if not sid or not q:
+            self.send_json(400, {'error': {
+                'message': '需要 session 和 query 参数'}})
+            return
+
+        conn = RS.connect()
+        try:
+            RS.purge_expired(conn)
+            r = RG.rag(
+                conn, sid, q,
+                top_k=int(prm.get('top_k') or 3),
+                mode=prm.get('mode') or 'hybrid',
+                snippet=int(prm.get('snippet') or 400),
+                strict=bool(prm.get('strict')))
+        finally:
+            conn.close()
+
+        log(f'RAG问答 [{sid[:12]}] "{q[:30]}" → '
+            f'{len(r.get("evidence") or [])} 条证据 / {r.get("ms")}ms')
+        self.send_json(200, r)
+
+    # ── 历史量化 ──
+    def quantify_history(self, sid, messages, gov, task=''):
+        """把较旧的历史消息量化入库，返回统计。
+
+        策略：
+          · 保留最近 K 条原文（K 由 recentKeep 配置）
+          · 更早的消息 → 入 SQLite + 向量 → 生成摘要索引表
+          · 索引表体积更小，替换掉原始消息
+        """
+        # ── 模式判定 ──
+        # ① 先算当前历史 token 估算
+        hist_units = sum(
+            RS.u16(m.get('content') if isinstance(m.get('content'), str)
+                   else json.dumps(m.get('content'), ensure_ascii=False))
+            for m in messages if isinstance(m, dict))
+        hist_tokens = int(hist_units / 1.8)   # 中英混合经验系数
+
+        # ② 自动切换：低于阈值保正确率，超过则压 token
+        mode = gov.get('historyMode', 'diff')
+        if gov.get('historyAutoSwitch', True):
+            thr = int(gov.get('historyTokenThreshold', 20000))
+            mode = 'full' if hist_tokens < thr else 'diff'
+            auto_note = f'auto({hist_tokens}<{thr}→full)' if hist_tokens < thr \
+                else f'auto({hist_tokens}≥{thr}→diff)'
+        else:
+            auto_note = f'manual({mode})'
+
+        # ③ 业务主题覆盖（优先级最高）
+        by_biz = gov.get('historyModeByBiz') or {}
+        biz_hit = None
+        for b, m in by_biz.items():
+            if b and b.lower() in (task or '').lower():
+                biz_hit = m
+                break
+        if biz_hit:
+            mode = biz_hit
+            auto_note = f'biz({b}→{mode})'
+
+        if mode == 'full':
+            # full 模式：全量原文照发，只做入库统计不替换
+            log(f'历史模式 {auto_note}：原文透传 {hist_tokens} token')
+            return {'mode': 'full', 'messages': None,
+                    'autoNote': auto_note, 'histTokens': hist_tokens,
+                    'note': 'full 模式，历史原样透传'}
+
+
+        keep_recent = int(gov.get('recentKeep', 8))
+        if len(messages) <= keep_recent + 2:
+            return None
+
+        # 原文本总长不足阈值时量化无意义（索引表可能更大）
+        min_units = int(gov.get('historyMinUnits', 8000))
+        total_units = sum(
+            RS.u16(m.get('content') if isinstance(m.get('content'), str)
+                   else json.dumps(m.get('content'), ensure_ascii=False))
+            for m in messages if isinstance(m, dict))
+        if total_units < min_units:
+            return None
+
+        old_msgs = messages[:-keep_recent]
+        recent = messages[-keep_recent:]
+
+        # 组记录
+        recs = []
+        for i, m in enumerate(old_msgs):
+            if not isinstance(m, dict):
+                continue
+            c = m.get('content')
+            text = c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)
+            if not text:
+                continue
+            recs.append({
+                'kind': m.get('role', 'other'),
+                'seq': i,
+                'body': text,
+                'summary': first_sentence(text, 200),
+                'keywords': [],
+            })
+
+        if not recs:
+            return None
+
+        conn = RS.connect()
+        try:
+            RS.purge_expired(conn)          # 惰性清理
+            saved = RS.save_records(
+                conn, sid, recs,
+                ttl=int(gov.get('ttlSec', RS.DEFAULT_TTL_SEC)),
+                max_lifetime=int(gov.get('maxLifetimeSec', RS.DEFAULT_MAX_LIFETIME_SEC)),
+                embedder=None,              # 向量异步/离线做，避免阻塞请求
+            )
+            table, n, units = RS.build_index_table(conn, sid)
+        finally:
+            conn.close()
+
+        if not table:
+            return None
+
+        idx_units = RS.u16(table)
+        # 索引表更大就不替换（无收益）
+        if idx_units >= units:
+            log(f'历史量化无收益（索引 {idx_units} ≥ 原 {units}），跳过')
+            return None
+
+        note = {
+            'sessionId': sid,
+            'quantified': len(recs),
+            'saved': saved.get('saved', 0),
+            'indexUnits': idx_units,
+            'origUnits': units,
+        }
+        log(f'历史量化 [{sid[:14]}] {len(recs)} 条 → 索引 {idx_units} 单位'
+            f'（原 {units}，压缩 {units/max(idx_units,1):.1f}x）')
+
+        # ★ 构造替换后的 messages（B 策略：user 全留 + assistant 压缩）
+        # 实测依据：30 主题对比，B 策略准确率与 full 相同（29/30），
+        #           而 A 策略（全压）只有 27/30 —— 关键数字会被摘要吃掉。
+        sys_msgs = [m for m in messages
+                    if isinstance(m, dict) and m.get('role') == 'system']
+        # 旧消息拆成 user / assistant
+        old_user = [m for m in old_msgs
+                    if isinstance(m, dict) and m.get('role') == 'user']
+        old_asst = [m for m in old_msgs
+                    if isinstance(m, dict) and m.get('role') == 'assistant']
+        # assistant 压缩成索引行
+        asst_lines = []
+        for m in old_asst:
+            c = str(m.get('content') or '').replace('\n', ' ')
+            if not c:
+                continue
+            asst_lines.append(f'{RS.norm_hash(c)[:8]} {c[:40]}')
+        asst_index = ('早期助手回复索引（原文可按 hash 回取）：\n'
+                      + '\n'.join(asst_lines)) if asst_lines else ''
+
+        replaced = list(sys_msgs) + list(old_user)
+        if asst_index:
+            replaced.append({'role': 'system', 'content': asst_index})
+        replaced += recent
+
+        note['messages'] = replaced
+        note['newUnits'] = sum(
+            RS.u16(m.get('content') if isinstance(m.get('content'), str)
+                   else json.dumps(m.get('content'), ensure_ascii=False))
+            for m in replaced)
+        return note
+
+    # ── 转发工作模型（含本组件工具调用循环）──
+    def forward(self, cfg, body, session_id='', dry=False):
+        wk = cfg['working']
+        url = wk['url'].rstrip('/')
+        if not url.endswith('/v1'):
+            url += '/v1'
+        url += '/chat/completions'
+
+        msgs = list(body.get('messages') or [])
+        tools = body.get('tools') or []
+        max_rounds = 4          # 工具调用最多轮次，防无限循环
+        rnd = 0
+
+        while rnd < max_rounds:
+            rnd += 1
+            payload = {
+                'model': wk['model'],
+                'messages': msgs,
+                'temperature': body.get('temperature', 0),
+                'stream': False,
+            }
+            if tools:
+                payload['tools'] = tools
+            if body.get('max_tokens'):
+                payload['max_tokens'] = body['max_tokens']
+
+            data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            headers = {'Content-Type': 'application/json'}
+            if wk.get('sk'):
+                headers['Authorization'] = 'Bearer ' + wk['sk']
+
+            req = urllib.request.Request(url, data=data, method='POST',
+                                        headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=wk['timeoutMs'] / 1000) as r:
+                    resp = json.loads(r.read().decode('utf-8', 'replace'))
+            except urllib.error.HTTPError as e:
+                with STATS_LOCK_UPDATE() as s_:
+                    s_['errors'] += 1
+                detail = e.read()[:2000]
+                log(f'工作模型 HTTP {e.code}: {detail[:200]}')
+                self.send_raw(e.code, detail,
+                              e.headers.get('content-type', 'application/json'))
+                return
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                with STATS_LOCK_UPDATE() as s_:
+                    s_['errors'] += 1
+                log(f'工作模型连接失败: {e}')
+                self.send_json(502, {'error': {
+                    'message': f'working model unreachable: {e}'}})
+                return
+
+            choice = (resp.get('choices') or [{}])[0]
+            msg = choice.get('message') or {}
+            tool_calls = msg.get('tool_calls') or []
+
+            # 无工具调用 → 正常返回
+            if not tool_calls:
+                self.send_json(200, resp)
+                return
+
+            # 分离：本组件工具 vs 客户端工具
+            core_calls = [tc for tc in tool_calls
+                          if CT.is_core_tool((tc.get('function') or {}).get('name'))]
+            client_calls = [tc for tc in tool_calls
+                           if not CT.is_core_tool((tc.get('function') or {}).get('name'))]
+
+            # 若全是客户端工具 → 交回客户端执行（不干预）
+            if not core_calls:
+                log(f'转交客户端执行 {len(client_calls)} 个工具调用')
+                self.send_json(200, resp)
+                return
+
+            log(f'代理自执行 {len(core_calls)} 个核心工具'
+                f'（客户端工具 {len(client_calls)} 个转交）')
+
+            # 执行核心工具
+            msgs.append({'role': 'assistant', 'content': msg.get('content') or '',
+                         'tool_calls': core_calls})
+            for tc in core_calls:
+                fn = tc.get('function') or {}
+                name = fn.get('name')
+                try:
+                    args = json.loads(fn.get('arguments') or '{}')
+                except json.JSONDecodeError:
+                    args = {}
+                result, _is_json = CT.execute(name, args, session_id)
+                log(f'  {name}({str(args)[:60]}) → '
+                    f'{str(result)[:80].replace(chr(10), " ")}')
+                msgs.append({
+                    'role': 'tool',
+                    'tool_call_id': tc.get('id') or '',
+                    'content': json.dumps(result, ensure_ascii=False)[:8000],
+                })
+
+            # 若有客户端工具，需要交回客户端
+            if client_calls:
+                log(f'  同时有 {len(client_calls)} 个客户端工具，交回客户端')
+                resp['choices'][0]['message'] = {
+                    'role': 'assistant',
+                    'content': msg.get('content') or '',
+                    'tool_calls': client_calls,
+                }
+                # 把核心工具结果附加到 content 供客户端参考
+                resp['choices'][0]['message']['content'] = (
+                    (msg.get('content') or '') +
+                    '\n\n[核心工具已执行，结果供参考]')
+                self.send_json(200, resp)
+                return
+
+        # 超过轮次上限：返回最后一次
+        log(f'工具调用达 {max_rounds} 轮上限，强制返回')
+        self.send_json(200, resp)
+
+    def relay(self, resp):
+        ctype = resp.headers.get('content-type', 'application/json')
+        self.send_response(resp.status)
+        self.send_header('content-type', ctype)
+        self.send_header('cache-control', 'no-store')
+        self.send_header('transfer-encoding', 'chunked')
+        self.end_headers()
+        try:
+            while True:
+                rd = getattr(resp, 'read1', None)
+                chunk = rd(8192) if rd else resp.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(b'%x\r\n%s\r\n' % (len(chunk), chunk))
+                self.wfile.flush()
+            self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+
+    # ── models 端点（客户端列模型用）──
+    def serve_models(self):
+        """客户端列模型端点。
+
+        暴露两个 id：
+          · GLASSBOX_ALIAS  —— 本组件别名，客户端配这个即可
+          · 工作模型真名     —— 便于调试时直接用
+        """
+        cfg = CFG.load()
+        mid = cfg['working']['model']
+        data = [
+            {'id': GLASSBOX_ALIAS, 'object': 'model',
+             'created': 1794000000, 'owned_by': 'glassbox'},
+        ]
+        if mid and mid != GLASSBOX_ALIAS:
+            data.append({'id': mid, 'object': 'model',
+                         'created': 1677610602, 'owned_by': 'glassbox'})
+        self.send_json(200, {'object': 'list', 'data': data})
+
+    # ── 配置面板 ──
+    def handle_config_save(self, raw):
+        try:
+            incoming = json.loads(raw.decode('utf-8'))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            self.send_json(400, {'error': {'message': f'bad json: {e}'}})
+            return
+        cur = CFG.load()
+        # 五个段都要处理（proxy 是代理自身配置）
+        for sec in ('proxy', 'scoring', 'working', 'embedding', 'governance'):
+            if sec not in incoming or not isinstance(incoming[sec], dict):
+                continue
+            for k, v in incoming[sec].items():
+                # SK 传打码值时不覆盖；但空串**允许**（表示清空/不启用）
+                if k == 'sk' and '***' in str(v):
+                    continue
+                cur[sec][k] = v
+        ok, probs = CFG.validate(cur)
+        if not ok:
+            self.send_json(400, {'error': {'message': '配置校验失败',
+                                           'problems': probs}})
+            return
+        path = CFG.save(cur)
+        log(f'配置已保存: {path}')
+        self.send_json(200, {'ok': True, 'path': path})
+
+    def serve_admin(self):
+        html = ADMIN_HTML.encode('utf-8')
+        self.send_response(200)
+        self.send_header('content-type', 'text/html; charset=utf-8')
+        self.send_header('content-length', str(len(html)))
+        self.end_headers()
+        self.wfile.write(html)
+
+    # ── 辅助 ──
+    def stats(self):
+        with LOCK:
+            s = dict(STATS)
+        up = time.time() - s['started']
+        bb, ba = s['bytesBefore'], s['bytesAfter']
+        return {**s, 'uptimeSec': int(up),
+                'savedBytes': bb - ba,
+                'savedPct': round((bb - ba) / bb * 100, 1) if bb else 0,
+                'cacheEntries': len(SCORE_CACHE)}
+
+    def send_json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+        self.send_raw(code, data, 'application/json')
+
+    def send_raw(self, code, data, ctype):
+        self.send_response(code)
+        self.send_header('content-type', ctype)
+        self.send_header('content-length', str(len(data)))
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+ADMIN_HTML = '''<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>GlassBox · 提示词透明盒 · 配置面板</title>
+<style>
+body{font-family:system-ui,-apple-system,sans-serif;max-width:880px;margin:24px auto;padding:0 16px;background:#0d1117;color:#c9d1d9;line-height:1.6}
+h1{font-size:18px;border-bottom:1px solid #30363d;padding-bottom:10px;margin-bottom:4px}
+.sub{font-size:12px;color:#6e7681;margin-bottom:20px}
+h2{font-size:14px;color:#58a6ff;margin-top:28px;padding-top:8px;border-top:1px solid #21262d}
+h2 .badge{font-size:10px;color:#f0883e;font-weight:400;margin-left:8px}
+label{display:block;margin:10px 0 3px;font-size:12px;color:#8b949e}
+label .en{color:#484f58;font-size:11px;font-family:ui-monospace,monospace;margin-left:6px}
+input,select,textarea{width:100%;padding:7px 9px;background:#161b22;border:1px solid #30363d;border-radius:4px;color:#c9d1d9;font-size:13px;box-sizing:border-box}
+textarea{font-family:ui-monospace,monospace;resize:vertical;line-height:1.5}
+input:focus,select:focus,textarea:focus{outline:none;border-color:#58a6ff}
+input:disabled,select:disabled,textarea:disabled{opacity:.4;cursor:not-allowed}
+.row{display:flex;gap:12px}.row>div{flex:1}
+.hint{font-size:11px;color:#6e7681;margin-top:4px;line-height:1.5}
+.hint code{background:#161b22;padding:1px 4px;border-radius:3px;color:#79c0ff;font-size:11px}
+button{margin-top:20px;padding:9px 24px;background:#238636;border:0;border-radius:4px;color:#fff;cursor:pointer;font-size:13px;font-weight:500}
+button:hover{background:#2ea043}
+#msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
+.ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
+.tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+</style></head><body>
+
+<h1>GlassBox <span style="font-size:12px;color:#6e7681;font-weight:400">提示词透明盒</span></h1>
+<div class="sub">端侧治理微型网关 · 配置后端模型 · 提示词治理 · 工具缩水 · 历史量化</div>
+<div class="sub" style="margin-top:-12px">
+  客户端模型别名：<code style="background:#161b22;padding:2px 6px;border-radius:3px;color:#79c0ff">aspnmy/glassbox-20261114</code>
+  <span style="color:#484f58">（日期即版本号，与业务流程无关）</span>
+</div>
+
+<h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
+<div class="hint">本代理对客户端暴露 OpenAI 兼容端点。客户端配置：<br>
+  · <b>baseURL</b> → 下方监听地址 + <code>/v1</code><br>
+  · <b>apiKey</b>  → 下方接入密钥（若开启校验）<br>
+  · <b>model</b>   → <code>aspnmy/glassbox-20261114</code>（别名，内部会用工作模型）</div>
+
+<div class="row">
+  <div>
+    <label>监听地址 <span class="en">host</span></label>
+    <select id="p_host">
+      <option value="127.0.0.1">127.0.0.1 —— 仅本机访问（安全）</option>
+      <option value="0.0.0.0">0.0.0.0 —— 局域网可访问（需设 SK）</option>
+    </select>
+    <div class="hint">0.0.0.0 时其他机器可通过本机 IP 访问本代理</div>
+  </div>
+  <div>
+    <label>监听端口 <span class="en">port</span></label>
+    <input id="p_port" type="number" value="8788" min="1" max="65535">
+    <div class="hint">改端口后需重启代理生效</div>
+  </div>
+</div>
+
+<label>接入密钥 <span class="en">sk</span></label>
+<input id="p_sk" placeholder="留空则不修改；客户端 apiKey 填这个值">
+<div class="hint">端侧代理自身的鉴权 SK（单一用户，暂不支持多租户）</div>
+
+<label>强制校验 <span class="en">requireSk</span></label>
+<select id="p_requiresk">
+  <option value="0">关闭 —— 本机访问无需密钥（仅建议 127.0.0.1 时用）</option>
+  <option value="1">开启 —— 必须携带正确密钥才能访问</option>
+</select>
+<div class="hint">绑定 0.0.0.0 时必须开启，否则局域网任何人可访问</div>
+
+<div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin-top:10px">
+  <b style="color:#8b949e">自动生成密钥</b>：点下面的按钮生成一个随机 SK，
+  然后复制到客户端配置的 apiKey 里。<br>
+  <button type="button" onclick="genSk()" style="margin-top:8px;padding:6px 14px;background:#1f6feb;font-size:12px">生成随机密钥</button>
+</div>
+
+<h2>① 评分模型 <span class="tag">用于工具关联打分</span></h2>
+<div class="hint">工具缩水前先调此模型给每个工具打 0-100 分，低于阈值的剔除。分片并行调用。</div>
+
+<label>接口地址 <span class="en">url</span></label>
+<input id="s_url" placeholder="http://10.168.3.123:31400/v1">
+<div class="hint">评分模型所在网关的 OpenAI 兼容端点，需以 <code>/v1</code> 结尾</div>
+
+<label>访问密钥 <span class="en">sk</span></label>
+<input id="s_sk" placeholder="留空则不修改现有值">
+<div class="hint">评分模型的 API Key；留空或显示打码值时不覆盖</div>
+
+<div class="row">
+  <div>
+    <label>模型名称 <span class="en">model</span></label>
+    <input id="s_model" placeholder="aspnmy/qwen3.8-27b-local">
+    <div class="hint">建议用本地小模型，零成本</div>
+  </div>
+  <div>
+    <label>每片工具数 <span class="en">maxPerChunk</span></label>
+    <input id="s_chunk" type="number" value="25" min="5" max="100">
+    <div class="hint">单次请求给模型几个工具，实测 15-30 较优</div>
+  </div>
+  <div>
+    <label>并发分片数 <span class="en">concurrency</span></label>
+    <input id="s_conc" type="number" value="6" min="1" max="32">
+    <div class="hint">并行请求数，实测并行比串行快 8 倍</div>
+  </div>
+  <div>
+    <label>保留分数阈值 <span class="en">threshold</span></label>
+    <input id="s_thr" type="number" value="80" min="0" max="100">
+    <div class="hint">≥此分的工具保留，低于则剔除</div>
+  </div>
+</div>
+
+<h2>② 工作模型 <span class="tag">实际执行任务</span></h2>
+<div class="hint">客户端的 <code>model</code> 字段会被忽略，一律用这里配置的模型。</div>
+
+<label>接口地址 <span class="en">url</span></label>
+<input id="w_url" placeholder="http://10.168.3.123:31400/v1">
+<div class="hint">工作模型所在网关的 OpenAI 兼容端点</div>
+
+<label>访问密钥 <span class="en">sk</span></label>
+<input id="w_sk" placeholder="留空则不修改现有值">
+<div class="hint">工作模型的 API Key</div>
+
+<label>模型名称 <span class="en">model</span></label>
+<input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
+<div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
+
+<h2>③ 向量模型 <span class="tag">本地，自动检测</span></h2>
+<label>检测状态 <span class="en">modelDir</span></label>
+<input id="e_dir" readonly>
+<div class="hint">Qwen3-Embedding-0.6B，1024 维，完全本机推理，不联网</div>
+
+<h2>④ 系统提示词治理 <span class="badge">省 token + 保前缀缓存</span></h2>
+<div class="hint">客户端注入的 system 提示词实测可达 13 万单位，含大量品牌自述等无效内容。
+替换为固定提示词后，每轮前缀完全一致，工作模型前缀缓存命中率极高。</div>
+
+<label>治理模式 <span class="en">systemMode</span></label>
+<select id="g_sysmode" onchange="toggleSys()">
+  <option value="replace">replace —— 用固定提示词整体替换（推荐）</option>
+  <option value="extract">extract —— 只保留安全相关片段</option>
+  <option value="keep">keep —— 不处理，原样透传</option>
+</select>
+<div class="hint"><code>replace</code> 省 token 最多且缓存最好；<code>extract</code> 折中；<code>keep</code> 仅调试用</div>
+
+<label>固定系统提示词 <span class="en">systemPrompt</span></label>
+<textarea id="g_sysprompt" rows="8" placeholder="留空则 replace 模式不生效。示例：&#10;You are a coding assistant.&#10;Follow the workspace conventions.&#10;Ask before destructive actions."></textarea>
+<div class="hint">此文本会替换客户端全部 system/developer 消息，直接决定工作模型行为</div>
+
+<label>extract 保留关键词 <span class="en">systemExtractKeep</span></label>
+<input id="g_syskeep" placeholder="approval,permission,sandbox,审批,权限,沙箱,安全">
+<div class="hint">仅 extract 模式生效：含这些词的 system 片段会保留</div>
+
+<h2>⑤ 历史治理模式 <span class="badge">决定 token 恒定 or 线性增长</span></h2>
+<div class="hint">端侧用户需求线性关联（实测 75-99.9% 复用）。
+<code>diff</code> 让 token 恒定；<code>full</code> 全量原文防幻觉但线性膨胀。</div>
+
+<label>默认模式 <span class="en">historyMode</span></label>
+<select id="g_hmode" onchange="toggleHmode()">
+  <option value="diff">diff —— 索引表 + 增量（推荐）</option>
+  <option value="full">full —— 全量原文（防幻觉）</option>
+</select>
+<div class="hint"><code>diff</code> = user 消息全留 + assistant 压成索引行；<code>full</code> = 原样透传</div>
+
+<div class="row">
+  <div>
+    <label>自动切换开关 <span class="en">historyAutoSwitch</span></label>
+    <select id="g_hauto">
+      <option value="1">开启 —— 按阈值自动选模式（推荐）</option>
+      <option value="0">关闭 —— 固定用上面的默认模式</option>
+    </select>
+    <div class="hint">开启后按历史 token 量自动决定用 diff 还是 full</div>
+  </div>
+  <div>
+    <label>切换阈值 <span class="en">historyTokenThreshold</span></label>
+    <input id="g_hthr" type="number" value="20000" min="1000">
+    <div class="hint">低于此值用 full 保正确率，超过用 diff 压 token</div>
+  </div>
+  <div>
+    <label>保留最近条数 <span class="en">recentKeep</span></label>
+    <input id="g_hkeep" type="number" value="8" min="2" max="50">
+    <div class="hint">最近 N 条消息始终保留原文，不参与压缩</div>
+  </div>
+</div>
+<div class="hint">实测参考：20 轮历史约 7.5k token，50 轮约 19k，100 轮约 45k</div>
+
+<label>按业务主题覆盖 <span class="en">historyModeByBiz</span></label>
+<input id="g_hbiz" placeholder='{"编译":"full","数据库":"diff"}'>
+<div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin-top:6px">
+  <b style="color:#8b949e">格式</b>：JSON 对象，键值对形式 <code>{"关键词":"模式"}</code><br>
+  <b style="color:#8b949e">键</b>：任务文本中的关键词（不区分大小写，子串匹配）<br>
+  <b style="color:#8b949e">值</b>：只能是 <code>"full"</code> 或 <code>"diff"</code><br>
+  <b style="color:#8b949e">优先级</b>：最高，命中即覆盖自动切换与默认模式<br>
+  <b style="color:#8b949e">匹配规则</b>：按顺序遍历，<b>第一个命中的键</b>生效；都不命中则走自动切换<br>
+  <br>
+  <b style="color:#8b949e">示例</b>：<br>
+  <code>{"编译":"full","构建":"full","cargo":"full"}</code> — 编译类用全量原文防错<br>
+  <code>{"数据库":"diff","查询":"diff"}</code> — 查询类用 diff 省 token<br>
+  <code>{"编译":"full","数据库":"diff","测试":"full"}</code> — 混合配置<br>
+  <br>
+  <b style="color:#8b949e">留空</b>：填 <code>{}</code> 表示不启用主题覆盖，全部走自动切换<br>
+  <b style="color:#f0883e">注意</b>：JSON 必须用双引号，不能用单引号；保存时会校验格式
+</div>
+
+<h2>⑥ 其他治理参数</h2>
+
+<div class="row">
+  <div>
+    <label>业务场景 <span class="en">preset</span></label>
+    <select id="g_preset">
+      <option value="all">all —— 不按业务筛，只压 schema</option>
+      <option value="general">general —— 日常问答</option>
+      <option value="coding">coding —— 编程</option>
+      <option value="ops">ops —— 运维</option>
+      <option value="memory">memory —— 记忆/RAG</option>
+      <option value="reverse">reverse —— 逆向</option>
+    </select>
+    <div class="hint">按业务域预筛工具；<code>all</code> 最安全</div>
+  </div>
+  <div>
+    <label>工具治理 <span class="en">toolsMode</span></label>
+    <select id="g_tools">
+      <option value="summary">summary —— schema 压成字段名（推荐）</option>
+      <option value="off">off —— 原样透传</option>
+    </select>
+    <div class="hint">实测压缩零风险，省 60%</div>
+  </div>
+  <div>
+    <label>提示词治理 <span class="en">promptMode</span></label>
+    <select id="g_prompt">
+      <option value="clean">clean —— 去重+剥离空行（推荐）</option>
+      <option value="off">off —— 原样透传</option>
+    </select>
+    <div class="hint">清理重复消息与冗余空行</div>
+  </div>
+  <div>
+    <label>评分缓存时长 <span class="en">cacheTtlSec</span></label>
+    <input id="g_ttl" type="number" value="3600" min="60">
+    <div class="hint">单位秒；评分结果缓存，避免重试时重算</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label>历史量化开关 <span class="en">historyEnabled</span></label>
+    <select id="g_henable">
+      <option value="1">开启 —— 正常量化</option>
+      <option value="0">关闭 —— 不做量化</option>
+    </select>
+    <div class="hint">关闭后历史不做入库与索引</div>
+  </div>
+  <div>
+    <label>量化最小体积 <span class="en">historyMinUnits</span></label>
+    <input id="g_hmin" type="number" value="8000" min="0">
+    <div class="hint">历史总单位低于此不做量化（索引可能更大）</div>
+  </div>
+  <div>
+    <label>数据空闲过期 <span class="en">ttlSec</span></label>
+    <input id="g_dttl" type="number" value="86400" min="600">
+    <div class="hint">单位秒；每次访问重置，默认 24 小时</div>
+  </div>
+  <div>
+    <label>绝对最大寿命 <span class="en">maxLifetimeSec</span></label>
+    <input id="g_dmax" type="number" value="2592000" min="3600">
+    <div class="hint">单位秒；从创建起算不可延长，默认 30 天</div>
+  </div>
+</div>
+
+<button onclick="save()">保存配置</button>
+<div id="msg"></div>
+
+<script>
+function $(id){return document.getElementById(id)}
+function toggleSys(){
+  const m=$('g_sysmode').value;
+  $('g_sysprompt').disabled = (m!=='replace');
+  $('g_syskeep').disabled = (m!=='extract');
+}
+function toggleHmode(){
+  const m=$('g_hmode').value;
+  $('g_hkeep').disabled = (m==='full');
+}
+function genSk(){
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let s='sk-gb-';
+  const arr=new Uint8Array(32);
+  crypto.getRandomValues(arr);
+  for(const b of arr) s+=chars[b%chars.length];
+  $('p_sk').value=s;
+  $('msg').className='ok';
+  $('msg').textContent='已生成密钥，记得点「保存配置」后复制到客户端 apiKey';
+}
+async function load(){
+  const r = await fetch('/admin/config');
+  const c = await r.json();
+  const g = c.governance||{}, sc=c.scoring||{}, wk=c.working||{};
+
+  const px = c.proxy||{};
+  $('p_host').value = px.host||'127.0.0.1';
+  $('p_port').value = px.port||8788;
+  $('p_sk').value = px.sk||'';
+  $('p_requiresk').value = px.requireSk?'1':'0';
+
+  $('s_url').value=sc.url||''; $('s_sk').value=sc.sk||'';
+  $('s_model').value=sc.model||'';
+  $('s_chunk').value=sc.maxPerChunk||25;
+  $('s_conc').value=sc.concurrency||6;
+  $('s_thr').value=sc.threshold||80;
+
+  $('w_url').value=wk.url||''; $('w_sk').value=wk.sk||'';
+  $('w_model').value=wk.model||'';
+
+  $('e_dir').value = (c.embedding&&c.embedding.autoDetect!==false)
+    ? '自动检测（Qwen3-Embedding-0.6B / 1024维）' : '自定义';
+
+  $('g_sysmode').value=g.systemMode||'replace';
+  $('g_sysprompt').value=g.systemPrompt||'';
+  $('g_syskeep').value=(g.systemExtractKeep||[]).join(',');
+
+  $('g_hmode').value=g.historyMode||'diff';
+  $('g_hauto').value=(g.historyAutoSwitch!==false)?'1':'0';
+  $('g_hthr').value=g.historyTokenThreshold||20000;
+  $('g_hkeep').value=g.recentKeep||8;
+  $('g_hbiz').value=JSON.stringify(g.historyModeByBiz||{});
+
+  $('g_preset').value=g.preset||'all';
+  $('g_tools').value=g.toolsMode||'summary';
+  $('g_prompt').value=g.promptMode||'clean';
+  $('g_ttl').value=g.cacheTtlSec||3600;
+  $('g_henable').value=(g.historyEnabled!==false)?'1':'0';
+  $('g_hmin').value=g.historyMinUnits||8000;
+  $('g_dttl').value=g.ttlSec||86400;
+  $('g_dmax').value=g.maxLifetimeSec||2592000;
+
+  toggleSys(); toggleHmode();
+}
+async function save(){
+  let biz={};
+  try{ biz=JSON.parse($('g_hbiz').value||'{}') }catch(e){
+    $('msg').className='err'; $('msg').textContent='业务主题覆盖不是合法 JSON'; return;
+  }
+  const body={
+    proxy:{host:$('p_host').value,port:+$('p_port').value,
+      sk:$('p_sk').value,requireSk:$('p_requiresk').value==='1'},
+    scoring:{url:$('s_url').value,sk:$('s_sk').value,model:$('s_model').value,
+      maxPerChunk:+$('s_chunk').value,concurrency:+$('s_conc').value,
+      threshold:+$('s_thr').value},
+    working:{url:$('w_url').value,sk:$('w_sk').value,model:$('w_model').value},
+    governance:{
+      systemMode:$('g_sysmode').value,
+      systemPrompt:$('g_sysprompt').value,
+      systemExtractKeep:$('g_syskeep').value.split(',').map(s=>s.trim()).filter(Boolean),
+      historyMode:$('g_hmode').value,
+      historyAutoSwitch:$('g_hauto').value==='1',
+      historyTokenThreshold:+$('g_hthr').value,
+      recentKeep:+$('g_hkeep').value,
+      historyModeByBiz:biz,
+      preset:$('g_preset').value,
+      toolsMode:$('g_tools').value,
+      promptMode:$('g_prompt').value,
+      cacheTtlSec:+$('g_ttl').value,
+      historyEnabled:$('g_henable').value==='1',
+      historyMinUnits:+$('g_hmin').value,
+      ttlSec:+$('g_dttl').value,
+      maxLifetimeSec:+$('g_dmax').value
+    }
+  };
+  const r=await fetch('/admin/config',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d=await r.json();
+  const m=$('msg');
+  if(d.ok){m.className='ok';m.textContent='配置已保存 → '+d.path}
+  else{m.className='err';m.textContent='保存失败：'+JSON.stringify(d.error)}
+}
+load();
+</script></body></html>'''
+
+
+
+def main():
+    ap = argparse.ArgumentParser(description='本地治理代理')
+    ap.add_argument('--port', type=int, default=8788)
+    ap.add_argument('--host', default='127.0.0.1')
+    ap.add_argument('--dry-run', action='store_true')
+    a = ap.parse_args()
+
+    cfg = CFG.load()
+    ok, probs = CFG.validate(cfg)
+    Handler.dry_run = a.dry_run
+
+    log('=' * 62)
+    log(f'GlassBox · 提示词透明盒  v{GLASSBOX_ALIAS.split("-")[-1]}')
+    log(f'端点     http://{a.host}:{a.port}/v1')
+    log(f'模型别名 {GLASSBOX_ALIAS}')
+    log(f'配置面板 http://{a.host}:{a.port}/admin')
+    log(f'评分模型 {cfg["scoring"]["model"]}（分片{cfg["scoring"]["maxPerChunk"]}'
+        f' 并发{cfg["scoring"]["concurrency"]}）')
+    log(f'工作模型 {cfg["working"]["model"]}')
+    emb = CFG.detect_embedding_dir()
+    log(f'向量模型 {"已检测" if emb else "未检测到"}')
+    if not ok:
+        log('配置问题: ' + '; '.join(probs))
+    if a.dry_run:
+        log('模式 干跑（不转发）')
+    log('=' * 62)
+
+    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        log('已停止')
+        srv.server_close()
+
+
+if __name__ == '__main__':
+    if hasattr(sys.stdout, 'reconfigure'):
+        try:
+            sys.stdout.reconfigure(encoding='utf-8', line_buffering=True)
+            sys.stderr.reconfigure(encoding='utf-8')
+        except Exception:
+            pass
+    main()

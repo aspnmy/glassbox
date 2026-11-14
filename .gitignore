@@ -1,0 +1,15 @@
+# 数据文件（不提交）
+rag.db
+rag.db-wal
+rag.db-shm
+*.log
+*.err
+__pycache__/
+*.pyc
+
+# 测试产出
+correctness-*.json
+diff-variants-*.json
+quadrant-*.json
+test.log
+test.err
