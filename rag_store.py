@@ -160,8 +160,31 @@ def connect(path=None):
     conn.execute('PRAGMA synchronous=NORMAL')
     conn.execute('PRAGMA busy_timeout=30000')
     conn.executescript(SCHEMA)
+    _migrate(conn)
     conn.commit()
     return conn
+
+
+def _migrate(conn):
+    """增量迁移：给旧库补列。幂等。"""
+    cols = {r[1] for r in conn.execute('PRAGMA table_info(records_v2)')}
+    adds = [
+        ('human_score', 'INTEGER'),
+        ('human_note', 'TEXT'),
+        ('scored_at', 'INTEGER'),
+    ]
+    for name, typ in adds:
+        if name not in cols:
+            try:
+                conn.execute(f'ALTER TABLE records_v2 ADD COLUMN {name} {typ}')
+            except sqlite3.OperationalError:
+                pass
+    # 评分索引
+    try:
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_rec_hscore '
+                     'ON records_v2(human_score)')
+    except sqlite3.OperationalError:
+        pass
 
 
 def norm_hash(obj):
@@ -357,6 +380,145 @@ def list_sessions(conn):
         'SELECT session_id,workspace,model,first_seen,last_active,'
         'n_records,n_vectors,units FROM sessions_v2 ORDER BY last_active DESC'
     ).fetchall()
+
+
+# ── 人工评分 ─────────────────────────────────────────────
+def set_human_score(conn, session_id, h, score, note=''):
+    """设置单条记录的人工评分。
+
+    score: 0-100，None 表示清除评分
+    """
+    now = int(time.time())
+    if score is None:
+        conn.execute(
+            'UPDATE records_v2 SET human_score=NULL, human_note=NULL, '
+            'scored_at=? WHERE session_id=? AND hash=?',
+            (now, session_id, h))
+    else:
+        sc = max(0, min(100, int(score)))
+        conn.execute(
+            'UPDATE records_v2 SET human_score=?, human_note=?, scored_at=? '
+            'WHERE session_id=? AND hash=?',
+            (sc, str(note or '')[:500], now, session_id, h))
+    conn.commit()
+    return True
+
+
+def batch_score(conn, session_id, items):
+    """批量评分。items: [{hash, score, note}]"""
+    now = int(time.time())
+    n = 0
+    for it in items or []:
+        h = it.get('hash')
+        if not h:
+            continue
+        sc = it.get('score')
+        if sc is None:
+            conn.execute(
+                'UPDATE records_v2 SET human_score=NULL, human_note=NULL, '
+                'scored_at=? WHERE session_id=? AND hash=?',
+                (now, session_id, h))
+        else:
+            conn.execute(
+                'UPDATE records_v2 SET human_score=?, human_note=?, '
+                'scored_at=? WHERE session_id=? AND hash=?',
+                (max(0, min(100, int(sc))), str(it.get('note') or '')[:500],
+                 now, session_id, h))
+        n += 1
+    conn.commit()
+    return n
+
+
+def list_records(conn, session_id=None, kind=None, biz='', scored=None,
+                 min_score=None, max_score=None, q='', limit=50, offset=0,
+                 order='seq'):
+    """分页查记录，支持多维过滤。
+
+    scored: None=全部, True=已评, False=未评
+    biz: 业务主题（在 Python 侧归类过滤）
+    q: 关键词搜索（summary/body）
+    """
+    where = ['1=1']
+    args = []
+    if session_id:
+        where.append('session_id=?')
+        args.append(session_id)
+    if kind:
+        where.append('kind=?')
+        args.append(kind)
+    if scored is True:
+        where.append('human_score IS NOT NULL')
+    elif scored is False:
+        where.append('human_score IS NULL')
+    if min_score is not None:
+        where.append('human_score >= ?')
+        args.append(int(min_score))
+    if max_score is not None:
+        where.append('human_score <= ?')
+        args.append(int(max_score))
+    if q:
+        where.append('(summary LIKE ? OR body LIKE ?)')
+        args += [f'%{q}%', f'%{q}%']
+
+    ob = {'seq': 'seq ASC, hash', 'units': 'units DESC',
+          'score': 'COALESCE(human_score,-1) DESC, units DESC',
+          'recent': 'created_at DESC'}.get(order, 'seq ASC, hash')
+
+    w = ' AND '.join(where)
+    total = conn.execute(
+        f'SELECT COUNT(*) FROM records_v2 WHERE {w}', args).fetchone()[0]
+
+    rows = conn.execute(
+        f'SELECT session_id,hash,kind,seq,units,summary,keywords,'
+        f'human_score,human_note,scored_at '
+        f'FROM records_v2 WHERE {w} ORDER BY {ob} LIMIT ? OFFSET ?',
+        args + [limit, offset]).fetchall()
+
+    # 需要按业务主题过滤时，先取出来再在 Python 侧筛
+    from importlib import util as _u
+    out = []
+    for r in rows:
+        out.append({
+            'session': r[0], 'hash': r[1], 'kind': r[2], 'seq': r[3],
+            'units': r[4], 'summary': r[5] or '',
+            'keywords': json.loads(r[6]) if r[6] else [],
+            'score': r[7], 'note': r[8] or '', 'scoredAt': r[9],
+        })
+
+    return {'total': total, 'items': out, 'limit': limit, 'offset': offset}
+
+
+def score_stats(conn, session_id=None):
+    """评分进度统计。"""
+    w = ' WHERE session_id=?' if session_id else ''
+    a = (session_id,) if session_id else ()
+    row = conn.execute(
+        f'SELECT COUNT(*), '
+        f'SUM(CASE WHEN human_score IS NOT NULL THEN 1 ELSE 0 END), '
+        f'AVG(human_score) FROM records_v2{w}', a).fetchone()
+    total, scored, avg = row[0], row[1] or 0, row[2]
+
+    dist = {}
+    if scored:
+        for lo, hi, label in ((80, 100, '高(80-100)'), (60, 79, '较高(60-79)'),
+                              (40, 59, '中(40-59)'), (20, 39, '低(20-39)'),
+                              (0, 19, '噪音(0-19)')):
+            n = conn.execute(
+                f'SELECT COUNT(*) FROM records_v2{w} '
+                + (' AND' if w else ' WHERE')
+                + ' human_score >= ? AND human_score <= ?',
+                a + (lo, hi)).fetchone()[0]
+            if n:
+                dist[label] = n
+
+    return {
+        'total': total,
+        'scored': scored,
+        'unscored': total - scored,
+        'progress': round(scored / max(total, 1) * 100, 1),
+        'avgScore': round(avg, 1) if avg else None,
+        'dist': dist,
+    }
 
 
 # ── 工具索引（治理时去重合并）────────────────────────────

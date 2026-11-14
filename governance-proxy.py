@@ -856,6 +856,12 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif p in ('/admin', '/v1/admin'):
             self.serve_admin()
+        elif p == '/admin/rag/records':
+            self.handle_rag_records()
+        elif p == '/admin/rag/body':
+            self.handle_rag_record_body()
+        elif p == '/admin/rag/topics':
+            self.handle_rag_topics()
         elif p == '/admin/cost':
             self.handle_cost()
         elif p == '/admin/endpoint':
@@ -888,6 +894,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/restart':
             self.handle_restart()
+            return
+        if p == '/admin/rag/score':
+            self.handle_rag_score(raw)
             return
         if p == '/admin/cost/clear':
             self.handle_cost_clear()
@@ -1131,6 +1140,156 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── RAG 数据浏览与人工打分 ──
+    def handle_rag_records(self):
+        """GET /admin/rag/records —— 分页查记录。"""
+        import urllib.parse as up
+        prm = {}
+        if '?' in self.path:
+            qs = up.parse_qs(self.path.split('?', 1)[1])
+            prm = {k: v[0] for k, v in qs.items()}
+
+        def b(k):
+            v = prm.get(k)
+            return None if v in (None, '') else v in ('1', 'true', 'True')
+
+        conn = RS.connect()
+        try:
+            r = RS.list_records(
+                conn,
+                session_id=prm.get('session') or None,
+                kind=prm.get('kind') or None,
+                scored=b('scored'),
+                min_score=int(prm['min']) if prm.get('min') else None,
+                max_score=int(prm['max']) if prm.get('max') else None,
+                q=prm.get('q') or '',
+                limit=min(int(prm.get('limit') or 50), 200),
+                offset=int(prm.get('offset') or 0),
+                order=prm.get('order') or 'seq')
+            r['stats'] = RS.score_stats(conn, prm.get('session') or None)
+            r['sessions'] = [
+                {'id': x[0], 'records': x[5], 'units': x[7]}
+                for x in RS.list_sessions(conn)]
+        finally:
+            conn.close()
+        self.send_json(200, r)
+
+    def handle_rag_record_body(self):
+        """GET /admin/rag/body?session=&hash= —— 取单条原文。"""
+        import urllib.parse as up
+        prm = {}
+        if '?' in self.path:
+            qs = up.parse_qs(self.path.split('?', 1)[1])
+            prm = {k: v[0] for k, v in qs.items()}
+        sid, h = prm.get('session'), prm.get('hash')
+        if not sid or not h:
+            self.send_json(400, {'error': {'message': '需要 session 和 hash'}})
+            return
+        conn = RS.connect()
+        try:
+            row = RS.get_by_hash(conn, sid, h)
+            if not row:
+                self.send_json(404, {'error': {'message': '未找到'}})
+                return
+            body = row[5] or ''
+            self.send_json(200, {
+                'hash': row[0], 'kind': row[1], 'seq': row[2],
+                'units': row[3], 'summary': row[4],
+                'body': body[:20000],
+                'truncated': len(body) > 20000,
+                'totalUnits': row[3],
+            })
+        finally:
+            conn.close()
+
+    def handle_rag_score(self, raw):
+        """POST /admin/rag/score —— 人工打分。
+
+        body: {session, hash, score, note}  单条
+              或 {session, items:[{hash,score,note}]}  批量
+        """
+        try:
+            prm = json.loads(raw.decode('utf-8')) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prm = {}
+        sid = prm.get('session')
+        if not sid:
+            self.send_json(400, {'error': {'message': '需要 session'}})
+            return
+
+        conn = RS.connect()
+        try:
+            if 'items' in prm and isinstance(prm['items'], list):
+                n = RS.batch_score(conn, sid, prm['items'])
+                log(f'批量评分 {n} 条')
+            else:
+                h = prm.get('hash')
+                if not h:
+                    self.send_json(400, {'error': {'message': '需要 hash'}})
+                    return
+                sc = prm.get('score')
+                RS.set_human_score(conn, sid, h,
+                                   None if sc in (None, '') else int(sc),
+                                   prm.get('note') or '')
+                n = 1
+                log(f'人工评分 {h} → {sc}')
+            self.send_json(200, {'ok': True, 'count': n,
+                                 'stats': RS.score_stats(conn, sid)})
+        finally:
+            conn.close()
+
+    def handle_rag_topics(self):
+        """GET /admin/rag/topics —— 整理结果（分组 + 主题）。"""
+        import urllib.parse as up
+        prm = {}
+        if '?' in self.path:
+            qs = up.parse_qs(self.path.split('?', 1)[1])
+            prm = {k: v[0] for k, v in qs.items()}
+        sid = prm.get('session') or None
+
+        conn = RS.connect()
+        try:
+            try:
+                RS._migrate(conn)
+                conn.executescript(
+                    __import__('rag_consolidate').SCHEMA)
+                conn.commit()
+            except Exception:
+                pass
+
+            w = ' WHERE session_id=?' if sid else ''
+            a = (sid,) if sid else ()
+
+            topics = []
+            for r in conn.execute(
+                    f'SELECT session_id,biz,n_groups,units_before,units_after,'
+                    f'methodology,keywords,updated_at FROM rag_topics{w} '
+                    f'ORDER BY units_after DESC', a):
+                topics.append({
+                    'session': r[0], 'biz': r[1], 'groups': r[2],
+                    'unitsBefore': r[3], 'unitsAfter': r[4],
+                    'methodology': r[5] or '',
+                    'keywords': json.loads(r[6]) if r[6] else [],
+                    'updatedAt': r[7],
+                    'ratio': round((r[3] or 0) / max(r[4] or 1, 1), 1),
+                })
+
+            groups = []
+            for r in conn.execute(
+                    f'SELECT session_id,biz,seq_start,seq_end,n_records,'
+                    f'units_before,units_after,summary,method,created_at '
+                    f'FROM rag_groups{w} ORDER BY biz,seq_start', a):
+                groups.append({
+                    'session': r[0], 'biz': r[1],
+                    'seqStart': r[2], 'seqEnd': r[3], 'records': r[4],
+                    'unitsBefore': r[5], 'unitsAfter': r[6],
+                    'summary': r[7] or '', 'method': r[8],
+                })
+
+            self.send_json(200, {'topics': topics, 'groups': groups})
+        finally:
+            conn.close()
 
     # ── 成本对比（透明盒核心视图）──
     def handle_cost(self):
@@ -1787,6 +1946,47 @@ button:hover{background:#2ea043}
 #msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
 .ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
 .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+/* RAG 数据浏览 */
+#ragFilters{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;
+  margin:14px 0;padding:12px;background:#0d1117;border:1px solid #30363d;
+  border-radius:6px}
+#ragFilters>div{flex:0 0 auto}
+#ragFilters label{margin:0 0 4px;font-size:11px}
+#ragFilters input,#ragFilters select{padding:5px 8px;font-size:12px;
+  min-width:100px;margin:0}
+#ragFilters .wide input{min-width:180px}
+#ragStats{display:grid;grid-template-columns:repeat(5,1fr);gap:8px;margin:10px 0}
+#ragStats .s{background:#0d1117;border:1px solid #30363d;border-radius:5px;
+  padding:9px;text-align:center}
+#ragStats .s .k{font-size:10px;color:#6e7681}
+#ragStats .s .v{font-size:15px;font-weight:600;color:#c9d1d9;
+  font-family:ui-monospace,monospace}
+.rec{padding:10px;margin:6px 0;background:#0d1117;border:1px solid #21262d;
+  border-radius:5px}
+.rec.scored{border-left:3px solid #3fb950}
+.rec.hi{border-left:3px solid #f0883e}
+.rec-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap;
+  font-size:11px;color:#6e7681;margin-bottom:5px}
+.rec-kind{padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff}
+.rec-sum{font-size:12px;color:#c9d1d9;line-height:1.5;margin:4px 0;
+  word-break:break-word}
+.rec-btns{display:flex;gap:4px;align-items:center;margin-top:6px;
+  flex-wrap:wrap}
+.score-btn{padding:3px 9px;font-size:11px;border-radius:4px;border:1px solid #30363d;
+  background:#161b22;color:#8b949e;cursor:pointer;margin:0}
+.score-btn:hover{border-color:#58a6ff;color:#58a6ff}
+.score-btn.on{background:#238636;border-color:#238636;color:#fff}
+.score-btn.clear{background:#21262d}
+.score-cur{font-size:12px;color:#3fb950;font-family:ui-monospace;
+  margin-left:6px;min-width:50px}
+.topic-card{background:#0d1117;border:1px solid #30363d;border-radius:6px;
+  padding:14px;margin:10px 0}
+.topic-card h4{margin:0 0 8px;font-size:13px;color:#58a6ff;
+  display:flex;justify-content:space-between}
+.topic-card .meta{font-size:11px;color:#6e7681;font-weight:400}
+.topic-card .meth{font-size:12px;color:#8b949e;line-height:1.7;
+  white-space:pre-wrap;max-height:260px;overflow-y:auto;
+  background:#010409;padding:10px;border-radius:4px;margin-top:8px}
 /* Tab 导航 */
 #tabBar{display:flex;gap:4px;border-bottom:1px solid #30363d;
   margin:18px 0 0;padding:0}
@@ -1901,7 +2101,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <span style="color:#484f58">（日期即版本号，与业务流程无关）</span>
 </div>
 
-<div id="tabBar"><button class="tab-btn active" data-tab="settings" onclick="switchTab('settings')">设置</button><button class="tab-btn" data-tab="cost" onclick="switchTab('cost')">成本对比<span class="cnt" id="costCnt" style="display:none">0</span></button></div>
+<div id="tabBar"><button class="tab-btn active" data-tab="settings" onclick="switchTab('settings')">设置</button><button class="tab-btn" data-tab="cost" onclick="switchTab('cost')">成本对比<span class="cnt" id="costCnt" style="display:none">0</span></button><button class="tab-btn" data-tab="rag" onclick="switchTab('rag')">RAG 数据</button></div>
 
 <div id="paneSettings" class="tab-pane active">
 <div id="envBar" class="warn">
@@ -2166,6 +2366,37 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 </div>
 
+<div id="paneRag" class="tab-pane">
+<h2>RAG 数据浏览与人工打分 <span class="tag">修正评分体系</span></h2>
+<div class="hint">对记录打分（0-100）作为整理工具的输入：高分=事实密集优先提炼，
+低分=噪音可合并。打分结果存在 rag.db 的 human_score 字段。</div>
+
+<div id="ragStats"></div>
+
+<div id="ragFilters">
+  <div><label>会话</label><select id="rfSession" onchange="loadRag(0)"></select></div>
+  <div><label>类型</label><select id="rfKind" onchange="loadRag(0)">
+    <option value="">全部</option><option value="user">用户</option>
+    <option value="assistant">助手</option><option value="tool_call">工具调用</option>
+    <option value="tool_result">工具结果</option></select></div>
+  <div><label>评分状态</label><select id="rfScored" onchange="loadRag(0)">
+    <option value="">全部</option><option value="0">未评</option>
+    <option value="1">已评</option></select></div>
+  <div><label>排序</label><select id="rfOrder" onchange="loadRag(0)">
+    <option value="seq">时间序</option><option value="units">体积降序</option>
+    <option value="score">评分降序</option></select></div>
+  <div class="wide"><label>搜索</label>
+    <input id="rfQ" placeholder="摘要或正文关键词"></div>
+  <div><button class="env-btn" onclick="loadRag(0)">查询</button></div>
+</div>
+
+<div id="ragList"><div class="hint">加载中…</div></div>
+<div id="ragPager" style="text-align:center;margin:14px 0"></div>
+
+<h2>整理结果 <span class="tag">分组摘要与主题方法论</span></h2>
+<div id="ragTopics"><div class="hint">加载中…</div></div>
+</div>
+
 <div id="paneCost" class="tab-pane">
 <h2>成本对比 <span class="tag">透明盒核心视图</span></h2>
 <div class="hint">按业务主题统计每次请求的提示词体积：治理前 → 治理后 → 节省比例。
@@ -2180,6 +2411,243 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <script>
 function $(id){return document.getElementById(id)}
+// ══ RAG 数据浏览与打分 ══
+let RAG_OFFSET = 0;
+const RAG_LIMIT = 30;
+
+async function loadRag(offset){
+  if(offset !== undefined) RAG_OFFSET = offset;
+
+  const sid = $('rfSession') ? $('rfSession').value : '';
+  const kind = $('rfKind') ? $('rfKind').value : '';
+  const scored = $('rfScored') ? $('rfScored').value : '';
+  const order = $('rfOrder') ? $('rfOrder').value : 'seq';
+  const q = $('rfQ') ? $('rfQ').value.trim() : '';
+
+  const p = new URLSearchParams();
+  if(sid) p.set('session', sid);
+  if(kind) p.set('kind', kind);
+  if(scored === '1') p.set('scored', '1');
+  if(scored === '0') p.set('scored', '0');
+  if(q) p.set('q', q);
+  p.set('order', order);
+  p.set('limit', RAG_LIMIT);
+  p.set('offset', RAG_OFFSET);
+
+  try{
+    const r = await fetch('/admin/rag/records?' + p.toString());
+    const d = await r.json();
+    renderRagStats(d.stats);
+    renderRagSessionOptions(d.sessions || []);
+    renderRagList(d);
+  }catch(e){
+    $('ragList').innerHTML = '<div class="hint" style="color:#f85149">'
+      + '加载失败: ' + e.message + '</div>';
+  }
+}
+
+function renderRagSessionOptions(sessions){
+  const sel = $('rfSession');
+  if(!sel || sel.dataset.filled === '1') return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">全部会话</option>';
+  sessions.forEach(x => {
+    const sid = x.id || '';
+    const short = sid.replace(/^session-/, '').slice(0, 12);
+    const o = document.createElement('option');
+    o.value = sid;
+    o.textContent = short + ' (' + (x.records||0) + '条)';
+    sel.appendChild(o);
+  });
+  if(cur) sel.value = cur;
+  sel.dataset.filled = '1';
+}
+
+function renderRagStats(st){
+  if(!st) return;
+  const dist = st.dist || {};
+  let dh = '';
+  Object.entries(dist).forEach(([k,v]) => {
+    dh += '<span style="color:#8b949e;font-size:10px;margin-right:8px">'
+       +  k + ':' + v + '</span>';
+  });
+
+  $('ragStats').innerHTML =
+    '<div class="s"><div class="k">总记录</div><div class="v">'
+      + fmtNum(st.total) + '</div></div>'
+  + '<div class="s"><div class="k">已评分</div><div class="v" '
+      + 'style="color:#3fb950">' + fmtNum(st.scored) + '</div></div>'
+  + '<div class="s"><div class="k">未评分</div><div class="v" '
+      + 'style="color:#f0883e">' + fmtNum(st.unscored) + '</div></div>'
+  + '<div class="s"><div class="k">进度</div><div class="v">'
+      + st.progress + '<span style="font-size:11px">%</span></div></div>'
+  + '<div class="s"><div class="k">平均分</div><div class="v">'
+      + (st.avgScore !== null ? st.avgScore : '-') + '</div></div>';
+}
+
+function renderRagList(d){
+  const Q = String.fromCharCode(39);   // 单引号，避开转义层级
+  const box = $('ragList');
+  const items = d.items || [];
+
+  if(!items.length){
+    box.innerHTML = '<div class="hint" style="padding:14px;'
+      + 'border:1px dashed #30363d;border-radius:6px">没有匹配的记录</div>';
+    $('ragPager').innerHTML = '';
+    return;
+  }
+
+  let html = '';
+  items.forEach((it, i) => {
+    const sc = it.score;
+    const cls = sc === null || sc === undefined ? ''
+              : (sc >= 70 ? ' hi' : ' scored');
+    const sid = it.session || '';
+    const h = it.hash || '';
+
+    html += '<div class="rec' + cls + '">';
+    html += '<div class="rec-head">';
+    html += '<span class="rec-kind">' + (it.kind||'?') + '</span>';
+    html += '<span>seq=' + (it.seq ?? '-') + '</span>';
+    html += '<span>' + fmtNum(it.units) + ' 单位</span>';
+    html += '<span style="font-family:ui-monospace;color:#484f58">'
+         +  h + '</span>';
+    html += '</div>';
+
+    // 摘要
+    html += '<div class="rec-sum">'
+         +  (it.summary || '(无摘要)').replace(/</g,'&lt;') + '</div>';
+
+    // 评分按钮
+    html += '<div class="rec-btns">';
+    html += '<span style="font-size:11px;color:#6e7681;margin-right:4px">'
+         +  '人工评分</span>';
+    [100, 80, 60, 40, 20, 0].forEach(v => {
+      const on = (sc === v) ? ' on' : '';
+      html += '<button class="score-btn' + on + '" '
+           +  'onclick="scoreRec(' + Q + esc(sid) + Q + ',' + Q + h + Q + ',' + v + ')">'
+           +  v + '</button>';
+    });
+    if(sc !== null && sc !== undefined){
+      html += '<button class="score-btn clear" '
+           +  'onclick="scoreRec(' + Q + esc(sid) + Q + ',' + Q + h + Q + ',null)">'
+           +  '清除</button>';
+      html += '<span class="score-cur">当前 ' + sc + '</span>';
+    }
+    // 查看原文
+    html += '<button class="score-btn" style="margin-left:auto" '
+         +  'onclick="viewBody(' + Q + esc(sid) + Q + ',' + Q + h + Q + ')">'
+         +  '看原文</button>';
+    html += '</div>';
+    html += '</div>';
+  });
+
+  box.innerHTML = html;
+
+  // 分页
+  const total = d.total || 0;
+  const cur = RAG_OFFSET;
+  let pg = '<span style="font-size:12px;color:#6e7681">共 '
+         + fmtNum(total) + ' 条　';
+  if(cur > 0){
+    pg += '<button class="score-btn" onclick="loadRag('
+        + Math.max(0, cur - RAG_LIMIT) + ')">← 上一页</button> ';
+  }
+  if(cur + RAG_LIMIT < total){
+    pg += '<button class="score-btn" onclick="loadRag('
+        + (cur + RAG_LIMIT) + ')">下一页 →</button>';
+  }
+  pg += '</span>';
+  $('ragPager').innerHTML = pg;
+}
+
+function esc(s){
+  // 只转义会破坏 HTML 属性的字符；onclick 参数用 Q(单引号) 包裹
+  return String(s||'').split('&').join('&amp;')
+                    .split(String.fromCharCode(34)).join('&quot;')
+                    .split('<').join('&lt;').split('>').join('&gt;');
+}
+
+
+async function scoreRec(session, hash, score){
+  try{
+    const r = await fetch('/admin/rag/score', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({session, hash, score})
+    });
+    const d = await r.json();
+    if(d.ok){
+      renderRagStats(d.stats);
+      loadRag();   // 刷新列表显示新评分
+    }
+  }catch(e){ alert('评分失败: ' + e.message); }
+}
+
+async function viewBody(session, hash){
+  try{
+    const p = new URLSearchParams({session, hash});
+    const r = await fetch('/admin/rag/body?' + p.toString());
+    const d = await r.json();
+    if(d.error){ alert(d.error.message || '读取失败'); return; }
+
+    const html = '<div style="font-size:12px;color:#6e7681;margin-bottom:8px">'
+      + d.kind + ' · seq=' + d.seq + ' · ' + fmtNum(d.units) + ' 单位'
+      + (d.truncated ? '（已截断）' : '') + '</div>'
+      + '<div class="prompt-box" style="max-height:420px">'
+      + (d.body||'').replace(/</g,'&lt;') + '</div>';
+
+    const w = window.open('', '_blank', 'width=800,height=600');
+    w.document.write('<html><head><meta charset="utf-8">'
+      + '<title>'+hash+'</title><style>body{background:#0d1117;color:#c9d1d9;'
+      + 'font-family:system-ui;padding:16px}.prompt-box{background:#010409;'
+      + 'border:1px solid #21262d;border-radius:4px;padding:12px;'
+      + 'font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;'
+      + 'overflow-y:auto}</style></head><body>' + html + '</body></html>');
+    w.document.close();
+  }catch(e){ alert('读取失败: ' + e.message); }
+}
+
+async function loadRagTopics(){
+  const sid = $('rfSession') ? $('rfSession').value : '';
+  const p = new URLSearchParams();
+  if(sid) p.set('session', sid);
+
+  try{
+    const r = await fetch('/admin/rag/topics?' + p.toString());
+    const d = await r.json();
+    const box = $('ragTopics');
+    const topics = d.topics || [];
+
+    if(!topics.length){
+      box.innerHTML = '<div class="hint" style="padding:14px;'
+        + 'border:1px dashed #30363d;border-radius:6px">'
+        + '还没有整理结果。运行 <code>python rag_consolidate.py --session ...</code>'
+        + ' 生成分组摘要与主题方法论。</div>';
+      return;
+    }
+
+    let html = '';
+    topics.forEach(t => {
+      html += '<div class="topic-card">';
+      html += '<h4>' + t.biz
+           +  '<span class="meta">' + t.groups + ' 组 · '
+           +  fmtNum(t.unitsBefore) + ' → ' + fmtNum(t.unitsAfter)
+           +  ' 单位 (' + t.ratio + 'x)</span></h4>';
+      if(t.keywords && t.keywords.length){
+        html += '<div style="font-size:11px;color:#6e7681;margin-bottom:6px">'
+             +  t.keywords.map(k=>'#'+k).join(' ') + '</div>';
+      }
+      html += '<div class="meth">'
+           +  (t.methodology||'').replace(/</g,'&lt;') + '</div>';
+      html += '</div>';
+    });
+    box.innerHTML = html;
+  }catch(e){
+    $('ragTopics').innerHTML = '<div class="hint" style="color:#f85149">'
+      + '加载失败: ' + e.message + '</div>';
+  }
+}
+
 // ── Tab 切换 ──
 function switchTab(name){
   document.querySelectorAll('.tab-btn').forEach(b => {
@@ -2193,6 +2661,8 @@ function switchTab(name){
 
   // 切到成本页时刷新数据
   if(name === 'cost') loadCost();
+  // 切到 RAG 页时加载记录与整理结果
+  if(name === 'rag'){ loadRag(0); loadRagTopics(); }
   try{ localStorage.setItem('glassbox-tab', name); }catch(e){}
 }
 
