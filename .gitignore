@@ -17,3 +17,7 @@ diff-variants-*.json
 quadrant-*.json
 test.log
 test.err
+
+# 生成的索引表
+index-*.md
+index-*.json
