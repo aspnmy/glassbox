@@ -456,6 +456,208 @@ class STATS_LOCK_UPDATE:
         return False
 
 
+# ── 成本事件聚合 ─────────────────────────────────────────
+BIZ_RULES = [
+    ('编译构建', ('编译', '构建', 'cargo', 'build', 'compile', 'make', '链接')),
+    ('数据库', ('数据库', 'sql', 'mysql', 'postgres', '迁移', 'migrate', '表')),
+    ('逆向分析', ('逆向', '脱壳', '反编译', 'apk', 'ida', 'frida', '加固')),
+    ('测试验证', ('测试', 'pytest', '单测', '覆盖率', 'test')),
+    ('文档写作', ('文档', 'readme', '注释', '说明', 'markdown')),
+    ('部署运维', ('部署', 'docker', 'k8s', '容器', '上线', '运维', 'systemd')),
+    ('网络接口', ('接口', '网络', 'http', '端口', '网关', 'baseurl', 'api')),
+    ('语音视觉', ('语音', 'tts', '播报', '视觉', '截图', '图像')),
+    ('记忆检索', ('记忆', 'rag', '检索', '向量', '索引', '知识库')),
+    ('提示词治理', ('提示词', '治理', 'token', '压缩', '上下文', '成本')),
+    ('插件开发', ('插件', 'plugin', '技能', 'skill', '扩展')),
+    ('性能优化', ('性能', '缓存', '优化', '加速', '命中率')),
+]
+
+
+def classify_task(task):
+    """按任务文本判定业务主题。"""
+    t = str(task or '').lower()
+    for name, kws in BIZ_RULES:
+        for k in kws:
+            if k in t:
+                return name
+    return '其他'
+
+
+def load_cost_events(limit=200):
+    """读成本事件（从 JSONL 尾部取）。"""
+    if not os.path.exists(ARCHIVE):
+        return []
+    out = []
+    try:
+        with open(ARCHIVE, encoding='utf-8') as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if e.get('ev') == 'cost':
+                    out.append(e)
+    except OSError:
+        return []
+    return out[-limit:] if limit else out
+
+
+def aggregate_cost(events):
+    """聚合成本数据：总体 + 按主题 + 明细列表。"""
+    if not events:
+        return {
+            'empty': True,
+            'note': '暂无成本记录。发起一次对话后这里会出现数据。',
+            'byBiz': [], 'items': [],
+            'total': {'before': 0, 'after': 0, 'saved': 0, 'pct': 0,
+                      'requests': 0},
+        }
+
+    def tok(u):
+        return int(u / 1.8)
+
+    tot_b = tot_a = 0
+    biz_map = {}
+
+    items = []
+    for e in events:
+        t = e.get('total') or {}
+        b = int(t.get('before') or 0)
+        a = int(t.get('after') or 0)
+        tot_b += b
+        tot_a += a
+
+        biz = classify_task(e.get('task'))
+        m = biz_map.setdefault(biz, {
+            'biz': biz, 'requests': 0,
+            'before': 0, 'after': 0,
+            'sysBefore': 0, 'sysAfter': 0,
+            'toolsBefore': 0, 'toolsAfter': 0,
+            'histBefore': 0, 'histAfter': 0,
+            'systemMode': '', 'historyMode': '',
+        })
+        m['requests'] += 1
+        m['before'] += b
+        m['after'] += a
+
+        sy = e.get('system') or {}
+        tl = e.get('tools') or {}
+        hs = e.get('history') or {}
+        m['sysBefore'] += int(sy.get('before') or 0)
+        m['sysAfter'] += int(sy.get('after') or 0)
+        m['toolsBefore'] += int(tl.get('before') or 0)
+        m['toolsAfter'] += int(tl.get('after') or 0)
+        m['coreAdded'] = m.get('coreAdded', 0) + int(tl.get('coreAdded') or 0)
+        m['histBefore'] += int(hs.get('before') or 0)
+        m['histAfter'] += int(hs.get('after') or 0)
+        if sy.get('mode'):
+            m['systemMode'] = sy['mode']
+        if hs.get('mode'):
+            m['historyMode'] = hs['mode']
+
+        # 明细（倒序，最新在前）
+        items.append({
+            'at': e.get('at'),
+            'task': e.get('task') or '',
+            'biz': biz,
+            'session': e.get('session') or '',
+            'before': b, 'after': a,
+            'savedPct': round((1 - a / b) * 100, 1) if b else 0,
+            'tokBefore': tok(b), 'tokAfter': tok(a),
+            'consists': {
+                'system': {'before': int(sy.get('before') or 0),
+                           'after': int(sy.get('after') or 0),
+                           'mode': sy.get('mode') or ''},
+                'tools': {'before': int(tl.get('before') or 0),
+                          'after': int(tl.get('after') or 0),
+                          'coreAdded': int(tl.get('coreAdded') or 0),
+                          'coreCount': tl.get('coreCount') or 0,
+                          'countBefore': tl.get('countBefore'),
+                          'countAfter': tl.get('countAfter')},
+                'history': {'before': int(hs.get('before') or 0),
+                            'after': int(hs.get('after') or 0),
+                            'mode': hs.get('mode') or '',
+                            'quantified': hs.get('quantified') or 0},
+            },
+            'submit': int(t.get('submit') or 0),
+            'coreAdded': int(t.get('coreAdded') or 0),
+            'sample': e.get('sample') or {},
+            'model': e.get('model') or '',
+            'ms': e.get('ms') or 0,
+        })
+
+    items.reverse()
+
+    by_biz = []
+    for m in biz_map.values():
+        b, a = m['before'], m['after']
+        by_biz.append({
+            'biz': m['biz'],
+            'requests': m['requests'],
+            'before': b, 'after': a,
+            'tokBefore': tok(b), 'tokAfter': tok(a),
+            'saved': b - a,
+            'savedPct': round((1 - a / b) * 100, 1) if b else 0,
+            'consists': {
+                'system': {'before': m['sysBefore'], 'after': m['sysAfter'],
+                           'mode': m['systemMode']},
+                'tools': {'before': m['toolsBefore'],
+                          'after': m['toolsAfter'],
+                          'coreAdded': m.get('coreAdded', 0)},
+                'history': {'before': m['histBefore'],
+                            'after': m['histAfter'],
+                            'mode': m['historyMode']},
+            },
+        })
+    by_biz.sort(key=lambda x: -x['before'])
+
+    return {
+        'empty': False,
+        'total': {
+            'before': tot_b, 'after': tot_a,
+            'tokBefore': tok(tot_b), 'tokAfter': tok(tot_a),
+            'saved': tot_b - tot_a,
+            'pct': round((1 - tot_a / tot_b) * 100, 1) if tot_b else 0,
+            'requests': len(events),
+        },
+        'byBiz': by_biz,
+        'items': items[:100],
+        'currency': '单位（UTF-16 码元）；token ≈ 单位 / 1.8',
+    }
+
+
+# ── 体积测量 ─────────────────────────────────────────────
+def units_of(obj):
+    """把对象序列化后算 UTF-16 单位数（与 token 换算口径一致）。"""
+    try:
+        return len(json.dumps(obj, ensure_ascii=False)) if not isinstance(
+            obj, str) else len(obj)
+    except (TypeError, ValueError):
+        return 0
+
+
+def msg_units(messages):
+    """一组消息的总体积。"""
+    return units_of(messages or [])
+
+
+def split_units(messages):
+    """拆分 system 部分与非 system 部分。"""
+    sys_u = hist_u = 0
+    for m in (messages or []):
+        if not isinstance(m, dict):
+            continue
+        u = units_of(m)
+        if m.get('role') in ('system', 'developer'):
+            sys_u += u
+        else:
+            hist_u += u
+    return sys_u, hist_u
+
+
 # ── 系统提示词治理 ───────────────────────────────────────
 # 核心：客户端注入的 system 提示词含大量品牌自述/运行时噪音，
 #       替换为固定提示词后：
@@ -654,6 +856,8 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif p in ('/admin', '/v1/admin'):
             self.serve_admin()
+        elif p == '/admin/cost':
+            self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
         elif p == '/admin/env':
@@ -684,6 +888,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/restart':
             self.handle_restart()
+            return
+        if p == '/admin/cost/clear':
+            self.handle_cost_clear()
             return
         if p == '/admin/env':
             self.handle_env_action(raw)
@@ -717,6 +924,12 @@ class Handler(BaseHTTPRequestHandler):
         gov = cfg['governance']
         orig_bytes = len(json.dumps(body, ensure_ascii=False))
 
+        # ── 成本追踪：记录治理前各环节体积 ──
+        raw_messages = body.get('messages') or []
+        raw_tools = body.get('tools') or []
+        cost_sys0, cost_hist0 = split_units(raw_messages)
+        cost_tools0 = units_of(raw_tools)
+
         messages = clean_messages(body.get('messages'), gov)
 
         # ── 系统提示词治理（省 token + 保前缀缓存）──
@@ -728,6 +941,8 @@ class Handler(BaseHTTPRequestHandler):
             log(f'系统提示词 {sys_stat["mode"]}: {sys_stat["from"]}→{sys_stat["to"]} 条 '
                 f'| {sys_stat["origUnits"]}→{sys_stat["newUnits"]} 单位 '
                 f'(省{pct:.1f}%)')
+
+        cost_sys1 = split_units(messages)[0]
 
         task = user_text_of(messages)
 
@@ -807,8 +1022,11 @@ class Handler(BaseHTTPRequestHandler):
 
         # ── 合并本组件核心工具 + 同步工具索引 ──
         core_added = 0
+        core_units = 0
         if gov.get('coreToolsEnabled', True):
+            before_merge = units_of(tools_out)
             tools_out, core_added = CT.merge_into(tools_out)
+            core_units = units_of(tools_out) - before_merge
             out_tools = tools_out
         else:
             out_tools = tools_out
@@ -835,6 +1053,8 @@ class Handler(BaseHTTPRequestHandler):
         # ★ 用配置面板的工作模型，忽略客户端的 model
         out['model'] = cfg['working']['model']
 
+        cost_hist1 = split_units(messages)[1]
+        cost_tools1 = units_of(out_tools or [])
         new_bytes = len(json.dumps(out, ensure_ascii=False))
         elapsed = int((time.time() - t0) * 1000)
 
@@ -854,6 +1074,56 @@ class Handler(BaseHTTPRequestHandler):
                 'bytesBefore': orig_bytes, 'bytesAfter': new_bytes,
                 'ms': elapsed, 'workingModel': cfg['working']['model']})
 
+        # ── 成本明细事件（供面板做对比）──
+        c_sys = {'before': cost_sys0, 'after': cost_sys1,
+                 'mode': (sys_stat or {}).get('mode', 'keep')}
+        # 工具口径：
+        #   clientBefore 客户端原始
+        #   clientAfter  治理压缩后的客户端工具（不含核心工具）
+        #   coreAdded    代理新增的核心工具（换取能力，非退化）
+        c_tools = {
+            'before': cost_tools0,
+            'after': cost_tools1 - core_units,
+            'countBefore': n_before,
+            'countAfter': n_after - core_added,
+            'coreAdded': core_units,
+            'coreCount': core_added,
+            'totalAfter': cost_tools1,
+        }
+        c_hist = {'before': cost_hist0, 'after': cost_hist1,
+                  'mode': (history_note or {}).get('mode', 'full'),
+                  'quantified': (history_note or {}).get('quantified', 0)}
+
+        # 总计口径：
+        #   治理后（同口径）= 系统 + 压缩后客户端工具 + 历史
+        #   实际提交       = 治理后 + 代理新增核心工具
+        tot_before = cost_sys0 + cost_tools0 + cost_hist0
+        tot_after = cost_sys1 + (cost_tools1 - core_units) + cost_hist1
+        tot_submit = cost_sys1 + cost_tools1 + cost_hist1
+
+        record({
+            'at': int(time.time() * 1000),
+            'ev': 'cost',
+            'session': sid,
+            'task': (task or '')[:120],
+            'preset': gov.get('preset', 'all'),
+            'system': c_sys,
+            'tools': c_tools,
+            'history': c_hist,
+            'total': {'before': tot_before, 'after': tot_after,
+                      'submit': tot_submit,
+                      'coreAdded': core_units},
+            'ms': elapsed,
+            'model': cfg['working']['model'],
+            # 保留治理后的实际提示词片段（供人工核对）
+            'sample': {
+                'systemAfter': (gov.get('systemPrompt') or '')[:400]
+                    if c_sys['mode'] == 'replace' else '',
+                'task': (task or '')[:300],
+                'indexUnits': (history_note or {}).get('indexUnits', 0),
+            },
+        })
+
         if self.dry_run:
             self.send_json(200, {'dryRun': True, 'meta': {
                 'toolsBefore': n_before, 'toolsAfter': n_after,
@@ -861,6 +1131,43 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── 成本对比（透明盒核心视图）──
+    def handle_cost(self):
+        """GET /admin/cost —— 返回成本对比数据。
+
+        按主题（业务域）聚合，展示：
+          · 治理前体积 / token
+          · 治理后体积 / token
+          · 各环节节省明细
+          · 实际提示词样本
+        """
+        import urllib.parse as up
+        prm = {}
+        if '?' in self.path:
+            qs = up.parse_qs(self.path.split('?', 1)[1])
+            prm = {k: v[0] for k, v in qs.items()}
+
+        limit = int(prm.get('limit') or 200)
+        events = load_cost_events(limit)
+        summary = aggregate_cost(events)
+        self.send_json(200, summary)
+
+    def handle_cost_clear(self):
+        """POST /admin/cost/clear —— 清空成本记录（归档后清空）。"""
+        try:
+            if os.path.exists(ARCHIVE):
+                bak = ARCHIVE + '.old'
+                try:
+                    if os.path.exists(bak):
+                        os.remove(bak)
+                    os.replace(ARCHIVE, bak)
+                except OSError:
+                    pass
+            self.send_json(200, {'ok': True,
+                                 'message': '成本记录已归档为 .old'})
+        except OSError as e:
+            self.send_json(500, {'error': {'message': str(e)}})
 
     # ── 接入信息（baseURL / SK 组合）──
     def handle_endpoint_info(self):
@@ -1480,6 +1787,51 @@ button:hover{background:#2ea043}
 #msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
 .ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
 .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+/* 成本对比 */
+#costSection{margin:20px 0}
+.cost-kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
+.cost-card{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:14px}
+.cost-card .k{font-size:11px;color:#6e7681;margin-bottom:6px}
+.cost-card .v{font-size:20px;font-weight:600;color:#c9d1d9;font-family:ui-monospace,monospace}
+.cost-card .u{font-size:11px;color:#484f58;margin-left:3px;font-weight:400}
+.cost-card.good .v{color:#3fb950}
+.cost-card.warn .v{color:#f0883e}
+.bar-row{margin:10px 0}
+.bar-label{display:flex;justify-content:space-between;font-size:11px;
+  color:#8b949e;margin-bottom:4px}
+.bar-track{height:8px;background:#161b22;border-radius:4px;overflow:hidden;
+  display:flex}
+.bar-before{background:#f85149;height:100%}
+.bar-after{background:#3fb950;height:100%}
+.bar-saved{background:#21262d;height:100%}
+table.cost-tbl{width:100%;border-collapse:collapse;font-size:12px;
+  font-family:ui-monospace,monospace}
+table.cost-tbl th{text-align:left;padding:8px 6px;color:#6e7681;font-weight:500;
+  border-bottom:1px solid #30363d;font-size:11px;white-space:nowrap}
+table.cost-tbl td{padding:7px 6px;border-bottom:1px solid #161b22;
+  color:#c9d1d9;vertical-align:top}
+table.cost-tbl tr:hover td{background:#161b22}
+table.cost-tbl td.num{text-align:right;white-space:nowrap}
+.tag-mode{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;
+  background:#1f6feb33;color:#58a6ff}
+.pct-good{color:#3fb950}.pct-mid{color:#d29922}.pct-bad{color:#f85149}
+.cost-item{border:1px solid #21262d;border-radius:6px;margin:8px 0;
+  background:#0d1117;overflow:hidden}
+.cost-item summary{padding:10px 12px;cursor:pointer;font-size:12px;
+  display:flex;gap:10px;align-items:center;list-style:none}
+.cost-item summary::-webkit-details-marker{display:none}
+.cost-item summary:hover{background:#161b22}
+.cost-item[open] summary{border-bottom:1px solid #21262d}
+.cost-body{padding:12px;font-size:12px;line-height:1.7}
+.cost-body .row2{display:grid;grid-template-columns:100px 1fr;gap:8px;
+  margin:4px 0}
+.cost-body .k2{color:#6e7681}
+.prompt-box{background:#010409;border:1px solid #21262d;border-radius:4px;
+  padding:10px;margin:6px 0;font-family:ui-monospace,monospace;font-size:11px;
+  color:#8b949e;white-space:pre-wrap;max-height:200px;overflow-y:auto}
+.mini-bars{display:inline-flex;gap:1px;height:12px;vertical-align:middle}
+.mini-bars span{width:4px;border-radius:1px}
+.arrow{color:#484f58;margin:0 4px}
 /* 接入信息卡片 */
 #epCards{margin:12px 0}
 .ep-card{background:#0d1117;border:1px solid #30363d;border-radius:6px;
@@ -1551,6 +1903,14 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <label>模型下载地址 <span class="en">modelUrl</span></label>
   <input id="envUrl" placeholder="留空用默认 HuggingFace 源；可填内网镜像或 file:// 路径">
   <div class="hint">约 596 MB。内网环境建议填本地镜像地址，或先把模型放到本地再用 file:// 引用</div>
+</div>
+
+<h2>成本对比 <span class="tag">透明盒核心视图</span></h2>
+<div class="hint">按业务主题统计每次请求的提示词体积：治理前 → 治理后 → 节省比例。
+数据来自真实请求，不是估算值。</div>
+
+<div id="costSection">
+  <div class="hint">正在加载成本数据…</div>
 </div>
 
 <h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
@@ -1797,6 +2157,223 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <script>
 function $(id){return document.getElementById(id)}
+// ── 成本对比 ──
+async function loadCost(){
+  try{
+    const r = await fetch('/admin/cost?limit=300');
+    const d = await r.json();
+    renderCost(d);
+  }catch(e){
+    $('costSection').innerHTML =
+      '<div class="hint" style="color:#f85149">读取成本数据失败: '
+      + e.message + '</div>';
+  }
+}
+
+function fmtNum(n){
+  if(n === undefined || n === null) return '-';
+  return Number(n).toLocaleString('en-US');
+}
+
+function pctClass(p){
+  if(p >= 60) return 'pct-good';
+  if(p >= 30) return 'pct-mid';
+  return 'pct-bad';
+}
+
+function miniBars(before, after){
+  // 用 20 格表示：红=治理后占比，绿=节省占比
+  const total = 20;
+  const keep = before > 0 ? Math.max(0, Math.round(after / before * total)) : 0;
+  const saved = total - keep;
+  let h = '<span class="mini-bars">';
+  // 红色表示仍需发送的部分
+  for(let i=0;i<keep;i++) h += '<span style="background:#f85149"></span>';
+  // 绿色表示被治理掉的部分
+  for(let i=0;i<saved;i++) h += '<span style="background:#3fb950"></span>';
+  return h + '</span>';
+}
+
+function renderCost(d){
+  const box = $('costSection');
+
+  if(d.empty){
+    box.innerHTML = '<div class="hint" style="padding:14px;'
+      + 'border:1px dashed #30363d;border-radius:6px">'
+      + d.note + '</div>';
+    return;
+  }
+
+  const t = d.total;
+  let html = '';
+
+  // ── KPI 卡片 ──
+  html += '<div class="cost-kpi">';
+  html += '<div class="cost-card"><div class="k">请求数</div>'
+       +  '<div class="v">'+fmtNum(t.requests)+'</div></div>';
+  html += '<div class="cost-card"><div class="k">治理前 token</div>'
+       +  '<div class="v">'+fmtNum(t.tokBefore)+'</div></div>';
+  html += '<div class="cost-card good"><div class="k">治理后 token</div>'
+       +  '<div class="v">'+fmtNum(t.tokAfter)+'</div></div>';
+  html += '<div class="cost-card good"><div class="k">同口径节省</div>'
+       +  '<div class="v">'+t.pct+'<span class="u">%</span></div></div>';
+  html += '</div>';
+  html += '<div class="hint" style="margin-top:-4px">'
+       +  '同口径 = 只对比客户端原有内容（系统提示词 + 工具 + 历史）。'
+       +  '代理注入的 <code>rag_*</code> 核心工具属于新增能力，单独列出不计入节省。</div>';
+
+  // ── 总节省条 ──
+  const keepPct = t.before > 0 ? (t.after / t.before * 100) : 0;
+  html += '<div class="bar-row">';
+  html += '<div class="bar-label"><span>治理前 '+fmtNum(t.before)
+       +  ' 单位</span><span>治理后 '+fmtNum(t.after)+' 单位</span></div>';
+  html += '<div class="bar-track">';
+  html += '<div class="bar-after" style="width:'+keepPct+'%"></div>';
+  html += '<div class="bar-saved" style="width:'+(100-keepPct)+'%"></div>';
+  html += '</div></div>';
+
+  // ── 按主题表 ──
+  html += '<h3 style="font-size:13px;color:#8b949e;margin:18px 0 8px">'
+       +  '按业务主题</h3>';
+  html += '<table class="cost-tbl"><thead><tr>'
+       +  '<th>主题</th><th>次数</th><th style="text-align:right">治理前</th>'
+       +  '<th style="text-align:right">治理后</th>'
+       +  '<th style="text-align:right">节省</th><th>比例</th>'
+       +  '<th>组成（系统/工具/历史）</th></tr></thead><tbody>';
+
+  (d.byBiz||[]).forEach(b => {
+    const c = b.consists || {};
+    const sys = c.system || {}, tl = c.tools || {}, hs = c.history || {};
+    const parts = [];
+    if(sys.before) parts.push('系统 '+fmtNum(sys.after)+'/'+fmtNum(sys.before));
+    if(tl.before){
+      let t = '工具 '+fmtNum(tl.after)+'/'+fmtNum(tl.before);
+      if(tl.coreAdded) t += ' <span style="color:#f0883e">+核心'
+        + fmtNum(tl.coreAdded) + '</span>';
+      parts.push(t);
+    }
+    if(hs.before) parts.push('历史 '+fmtNum(hs.after)+'/'+fmtNum(hs.before));
+
+    html += '<tr>';
+    html += '<td>'+b.biz+'</td>';
+    html += '<td class="num">'+b.requests+'</td>';
+    html += '<td class="num">'+fmtNum(b.tokBefore)+'</td>';
+    html += '<td class="num">'+fmtNum(b.tokAfter)+'</td>';
+    html += '<td class="num '+pctClass(b.savedPct)+'">'+b.savedPct+'%</td>';
+    html += '<td>'+miniBars(b.before, b.after)+'</td>';
+    html += '<td style="font-size:10px;color:#6e7681">'
+         +  parts.join(' · ') + '</td>';
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+
+  // ── 明细 ──
+  html += '<h3 style="font-size:13px;color:#8b949e;margin:18px 0 8px">'
+       +  '最近请求明细 <span style="font-size:11px;color:#484f58">'
+       +  '（点击展开看实际提示词）</span></h3>';
+
+  (d.items||[]).slice(0, 40).forEach((it, i) => {
+    const c = it.consists || {};
+    const sys = c.system || {}, tl = c.tools || {}, hs = c.history || {};
+    const when = it.at ? new Date(it.at).toLocaleTimeString('zh-CN') : '';
+
+    html += '<details class="cost-item">';
+    html += '<summary>';
+    html += '<span style="color:#6e7681;min-width:60px;font-size:11px">'
+         +  when + '</span>';
+    html += '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;'
+         +  'white-space:nowrap">' + (it.task || '(无任务文本)') + '</span>';
+    html += '<span class="tag-mode">' + it.biz + '</span>';
+    html += '<span style="font-family:ui-monospace;font-size:11px">';
+    html += fmtNum(it.tokBefore) + ' <span class="arrow">→</span> '
+         +  fmtNum(it.tokAfter) + ' token</span>';
+    html += '<span class="'+pctClass(it.savedPct)+'" style="font-size:11px;'
+         +  'min-width:46px;text-align:right">-' + it.savedPct + '%</span>';
+    html += '</summary>';
+
+    html += '<div class="cost-body">';
+
+    // 组成明细
+    html += '<div class="row2"><div class="k2">系统提示词</div><div>'
+         +  fmtNum(sys.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(sys.after) + ' 单位 '
+         +  '<span class="tag-mode">'+(sys.mode||'keep')+'</span></div></div>';
+    html += '<div class="row2"><div class="k2">客户端工具</div><div>'
+         +  fmtNum(tl.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(tl.after) + ' 单位'
+         +  (tl.countBefore !== undefined && tl.countBefore !== null
+             ? '（'+tl.countBefore+' → '+(tl.countAfter??'-')+' 个）' : '')
+         +  '</div></div>';
+    if(tl.coreAdded){
+      html += '<div class="row2"><div class="k2">核心工具新增</div><div>'
+           +  '<span style="color:#f0883e">+'+fmtNum(tl.coreAdded)+' 单位'
+           +  (tl.coreCount ? '（'+tl.coreCount+' 个 rag_* 工具）' : '')
+           +  '</span> <span style="color:#6e7681;font-size:11px">'
+           +  '换取历史检索能力，非退化</span></div></div>';
+    }
+    html += '<div class="row2"><div class="k2">历史消息</div><div>'
+         +  fmtNum(hs.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(hs.after) + ' 单位 '
+         +  '<span class="tag-mode">'+(hs.mode||'full')+'</span>'
+         +  (hs.quantified ? '（量化 '+hs.quantified+' 条）' : '')
+         +  '</div></div>';
+    html += '<div class="row2"><div class="k2">同口径节省</div><div><b>'
+         +  fmtNum(it.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(it.after) + ' 单位</b>（≈'+fmtNum(it.tokAfter)
+         +  ' token）</div></div>';
+    if(it.submit){
+      html += '<div class="row2"><div class="k2">实际提交</div><div>'
+           +  fmtNum(it.submit) + ' 单位（≈'+fmtNum(Math.round(it.submit/1.8))
+           +  ' token）<span style="color:#6e7681;font-size:11px">'
+           +  ' 含核心工具</span></div></div>';
+    }
+    html += '<div class="row2"><div class="k2">模型</div><div>'
+         +  (it.model||'-') + '</div></div>';
+    if(it.session){
+      html += '<div class="row2"><div class="k2">会话</div><div style="'
+           +  'font-family:ui-monospace;font-size:11px;color:#6e7681">'
+           +  it.session + '</div></div>';
+    }
+
+    // 实际提示词
+    const sm = it.sample || {};
+    if(sm.task){
+      html += '<div class="row2"><div class="k2">实际提问</div><div></div></div>';
+      html += '<div class="prompt-box">'
+           +  (sm.task+'').replace(/</g,'&lt;') + '</div>';
+    }
+    if(sm.systemAfter){
+      html += '<div class="row2"><div class="k2">替换后的系统提示词</div>'
+           +  '<div></div></div>';
+      html += '<div class="prompt-box">'
+           +  (sm.systemAfter+'').replace(/</g,'&lt;') + '</div>';
+    }
+
+    html += '</div></details>';
+  });
+
+  // 说明
+  html += '<div class="hint" style="margin-top:12px">'
+       +  (d.currency || '') + '<br>'
+       +  '每次请求的明细记在 <code>~/.glassbox/proxy-events.jsonl</code>，'
+       +  '可 <code>tail -f</code> 实时查看。</div>';
+
+  html += '<button class="copy-btn" style="margin-top:10px" '
+       +  'onclick="clearCost()">归档并清空成本记录</button>';
+
+  box.innerHTML = html;
+}
+
+async function clearCost(){
+  if(!confirm('将现有成本记录归档为 .old 并清空，继续？')) return;
+  try{
+    const r = await fetch('/admin/cost/clear',{method:'POST',
+      headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if(d.ok){ loadCost(); }
+  }catch(e){ alert('清空失败: '+e.message); }
+}
+
 // ── 接入信息（baseURL / SK 复制）──
 async function loadEndpoint(){
   try{
@@ -2049,6 +2626,7 @@ async function load(){
   toggleSys(); toggleHmode();
   loadEnv();
   loadEndpoint();
+  loadCost();
 }
 async function save(){
   let biz={};
