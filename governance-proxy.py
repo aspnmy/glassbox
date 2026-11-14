@@ -602,6 +602,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/admin/config':
             self.handle_config_save(raw)
             return
+        if p == '/admin/restart':
+            self.handle_restart()
+            return
         if p in ('/v1/rag/search', '/rag/search'):
             self.handle_rag_search(raw)
             return
@@ -775,6 +778,60 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── 重启（自重启子进程后退出）──
+    def handle_restart(self):
+        """重启代理：拉起新进程后自身退出。
+
+        做法：
+          ① 用当前 Python 解释器 + 相同参数启动一个 detached 子进程
+          ② 子进程等 1.5 秒（等父进程释放端口）
+          ③ 父进程响应后退出
+        """
+        import subprocess
+        import sys as _sys
+
+        cfg = CFG.load()
+        px = cfg.get('proxy') or {}
+        host = str(px.get('host') or '127.0.0.1')
+        port = int(px.get('port') or 8788)
+
+        script = os.path.abspath(__file__)
+        cmd = [_sys.executable, script, '--host', host, '--port', str(port)]
+
+        log(f'收到重启请求 → 将监听 {host}:{port}')
+
+        # 先回响应，让浏览器拿到结果
+        self.send_json(200, {
+            'ok': True,
+            'message': f'正在重启，稍后请访问 http://{host}:{port}/admin',
+            'host': host, 'port': port,
+        })
+
+        # 用 detached 方式拉起新进程（Windows 用 CREATE_NEW_CONSOLE / DETACHED）
+        def _spawn():
+            time.sleep(1.5)          # 等父进程释放端口
+            try:
+                flags = 0
+                if os.name == 'nt':
+                    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+                    flags = 0x00000008 | 0x00000200
+                subprocess.Popen(
+                    cmd, cwd=os.path.dirname(script),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=flags,
+                    close_fds=True)
+                log('新进程已拉起，父进程退出')
+            except Exception as e:
+                log(f'拉起新进程失败: {e}')
+            finally:
+                os._exit(0)
+
+        # 后台线程执行，主线程返回后进程退出
+        th = threading.Thread(target=_spawn, daemon=True)
+        th.start()
 
     # ── RAG 检索端点（对应 kb_search / kb_rag）──
     def _rag_params(self, raw=None):
@@ -1163,9 +1220,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {'error': {'message': '配置校验失败',
                                            'problems': probs}})
             return
+
+        # 检测 host/port 是否变化（这两项必须重启才能生效）
+        old_px = CFG.load().get('proxy') or {}
+        new_px = cur.get('proxy') or {}
+        host_changed = str(old_px.get('host') or '') != str(new_px.get('host') or '')
+        port_changed = int(old_px.get('port') or 0) != int(new_px.get('port') or 0)
+        need_restart = host_changed or port_changed
+
         path = CFG.save(cur)
-        log(f'配置已保存: {path}')
-        self.send_json(200, {'ok': True, 'path': path})
+        log(f'配置已保存: {path}' +
+            (f'（host/port 变更，需重启）' if need_restart else ''))
+
+        resp = {'ok': True, 'path': path, 'needRestart': need_restart}
+        if need_restart:
+            resp['restartReason'] = (
+                f'监听地址从 {old_px.get("host")}:{old_px.get("port")} '
+                f'改为 {new_px.get("host")}:{new_px.get("port")}，'
+                f'端口绑定在启动时完成，必须重启才能生效')
+        self.send_json(200, resp)
 
     def serve_admin(self):
         html = ADMIN_HTML.encode('utf-8')
@@ -1223,6 +1296,21 @@ button:hover{background:#2ea043}
 #msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
 .ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
 .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+/* 重启确认弹窗 */
+#restartDlg{display:none;position:fixed;inset:0;background:#00000099;z-index:1000;
+  align-items:center;justify-content:center;backdrop-filter:blur(2px)}
+#restartBox{background:#161b22;border:1px solid #30363d;border-radius:8px;
+  padding:24px;max-width:520px;width:90%;box-shadow:0 8px 32px #00000080}
+#restartBox h3{margin:0 0 12px;font-size:16px;color:#f0883e}
+#restartBox p{margin:8px 0;font-size:13px;color:#c9d1d9;line-height:1.6}
+#restartBox code{background:#0d1117;padding:2px 6px;border-radius:3px;color:#79c0ff}
+#restartReason{font-size:12px;color:#8b949e;background:#0d1117;
+  padding:10px;border-radius:4px;border-left:2px solid #f0883e;margin:12px 0}
+.restartBtns{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
+.restartBtns button{margin:0;padding:8px 18px;font-size:13px}
+.btn-cancel{background:#21262d!important;color:#c9d1d9!important}
+.btn-cancel:hover{background:#30363d!important}
+#restartStatus{font-size:12px;color:#58a6ff;margin-top:10px;min-height:18px}
 </style></head><body>
 
 <h1>GlassBox <span style="font-size:12px;color:#6e7681;font-weight:400">提示词透明盒</span></h1>
@@ -1563,11 +1651,84 @@ async function save(){
     headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const d=await r.json();
   const m=$('msg');
-  if(d.ok){m.className='ok';m.textContent='配置已保存 → '+d.path}
-  else{m.className='err';m.textContent='保存失败：'+JSON.stringify(d.error)}
+
+  if(!d.ok){
+    m.className='err';
+    m.textContent='保存失败：'+JSON.stringify(d.error);
+    return;
+  }
+
+  m.className='ok';
+  m.textContent='配置已保存 → '+d.path;
+
+  // host/port 变更 → 提示重启
+  if(d.needRestart){
+    showRestartDialog(d.restartReason, body.proxy);
+  }
+}
+
+// ── 重启确认框 ──
+function showRestartDialog(reason, proxyCfg){
+  const dlg=$('restartDlg');
+  $('restartReason').textContent = reason || '配置变更需要重启才能生效';
+  const host = proxyCfg.host==='0.0.0.0' ? location.hostname : proxyCfg.host;
+  $('restartTarget').textContent = 'http://'+host+':'+proxyCfg.port+'/admin';
+  dlg.style.display='flex';
+}
+
+function closeRestartDialog(){
+  $('restartDlg').style.display='none';
+}
+
+async function doRestart(){
+  const btn=$('restartBtn');
+  btn.disabled=true;
+  btn.textContent='重启中…';
+  $('restartStatus').textContent='正在拉起新进程，请稍候…';
+
+  try{
+    const r=await fetch('/admin/restart',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    const d=await r.json();
+    if(d.ok){
+      $('restartStatus').textContent=
+        '重启指令已发出。3 秒后自动刷新…';
+      const target=d.host==='0.0.0.0'
+        ? 'http://'+location.hostname+':'+d.port+'/admin'
+        : 'http://'+d.host+':'+d.port+'/admin';
+      setTimeout(()=>{ location.href = target; }, 3000);
+    } else {
+      $('restartStatus').textContent='重启失败：'+(d.error||'未知');
+      btn.disabled=false; btn.textContent='确认重启';
+    }
+  }catch(e){
+    // 进程被杀导致连接中断，属于正常现象
+    $('restartStatus').textContent='进程已退出，3 秒后自动刷新…';
+    setTimeout(()=>{ location.reload(); }, 3000);
+  }
 }
 load();
-</script></body></html>'''
+</script>
+
+<!-- 重启确认弹窗 -->
+<div id="restartDlg">
+  <div id="restartBox">
+    <h3>⚠ 需要重启代理</h3>
+    <p>监听地址或端口已变更，端口绑定在启动时完成，<b>必须重启才能生效</b>。</p>
+    <div id="restartReason"></div>
+    <p>重启后配置面板地址将变为：<br>
+      <code id="restartTarget"></code></p>
+    <p style="font-size:12px;color:#6e7681">
+      重启期间代理会短暂中断（约 2 秒）。正在进行的请求可能失败。</p>
+    <div id="restartStatus"></div>
+    <div class="restartBtns">
+      <button class="btn-cancel" onclick="closeRestartDialog()">稍后手动重启</button>
+      <button id="restartBtn" onclick="doRestart()">确认重启</button>
+    </div>
+  </div>
+</div>
+
+</body></html>'''
 
 
 
