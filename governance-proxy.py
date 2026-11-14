@@ -112,6 +112,81 @@ def read_build_date():
 
 
 BUILD_DATE = read_build_date()
+
+
+def detect_lan_ips():
+    """探测本机可用于局域网访问的 IPv4 地址。
+
+    优先返回物理网卡（DHCP/静态）地址，排除：
+      · 回环 127.0.0.0/8
+      · 链路本地 169.254.0.0/16
+      · 虚拟网卡（WSL / Hyper-V / Docker / VirtualBox）
+    """
+    import socket
+    ips = []
+
+    # 方法一：连一个外部地址看本机出口 IP（不实际发包，只让系统选路）
+    try:
+        s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s_.connect(('10.255.255.255', 1))
+            ips.append(s_.getsockname()[0])
+        finally:
+            s_.close()
+    except OSError:
+        pass
+
+    # 方法二：解析主机名
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+
+    # 过滤：排除回环、链路本地、虚拟网卡网段
+    # 172.16.0.0/12 常用于 WSL / Hyper-V / Docker，但仍可能是真实局域网
+    # 这里用「是否为已知虚拟接口」判断更准
+    VIRTUAL_HINTS = ('vEthernet', 'WSL', 'Hyper-V', 'VirtualBox',
+                     'VMware', 'Loopback', 'Teredo', 'Docker')
+
+    def ok(ip):
+        if ip.startswith('127.') or ip.startswith('169.254.'):
+            return False
+        return True
+
+    # 优先用 psutil 排除虚拟网卡（若可用）
+    real = []
+    try:
+        import psutil
+        for name, addrs in psutil.net_if_addrs().items():
+            if any(h.lower() in name.lower() for h in VIRTUAL_HINTS):
+                continue
+            for a in addrs:
+                if a.family.name == 'AF_INET' and ok(a.address):
+                    if a.address not in real:
+                        real.append(a.address)
+    except (ImportError, Exception):
+        real = []
+
+    # 回退：用 UDP 探测 + 主机名解析的结果，过滤虚拟网段
+    if not real:
+        def likely_virtual(ip):
+            # 172.16-31.x.x 多为虚拟网卡
+            parts = ip.split('.')
+            if len(parts) == 4 and parts[0] == '172':
+                try:
+                    n = int(parts[1])
+                    if 16 <= n <= 31:
+                        return True
+                except ValueError:
+                    pass
+            return False
+        real = [ip for ip in ips if ok(ip) and not likely_virtual(ip)]
+
+    return real or [ip for ip in ips if ok(ip)]
 GLASSBOX_ALIAS = f'aspnmy/glassbox-{BUILD_DATE}'
 
 STATS = {
@@ -579,6 +654,8 @@ class Handler(BaseHTTPRequestHandler):
             })
         elif p in ('/admin', '/v1/admin'):
             self.serve_admin()
+        elif p == '/admin/endpoint':
+            self.handle_endpoint_info()
         elif p == '/admin/env':
             self.handle_env_check()
         elif p in ('/v1/rag/search', '/rag/search'):
@@ -784,6 +861,62 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── 接入信息（baseURL / SK 组合）──
+    def handle_endpoint_info(self):
+        """返回客户端可用的接入地址组合。
+
+        绑定 127.0.0.1  → 只有回环地址
+        绑定 0.0.0.0    → 回环 + 每个局域网 IP 各一条
+        """
+        cfg = CFG.load()
+        px = cfg.get('proxy') or {}
+        host = str(px.get('host') or '127.0.0.1')
+        port = int(px.get('port') or 8788)
+        sk = str(px.get('sk') or '')
+        need_sk = bool(px.get('requireSk'))
+        alias = GLASSBOX_ALIAS
+
+        endpoints = []
+
+        if host == '0.0.0.0':
+            # 局域网模式：回环 + 所有局域网 IP
+            endpoints.append({
+                'kind': 'loopback',
+                'label': '本机访问',
+                'baseUrl': f'http://127.0.0.1:{port}/v1',
+            })
+            for ip in detect_lan_ips():
+                endpoints.append({
+                    'kind': 'lan',
+                    'label': f'局域网（{ip}）',
+                    'baseUrl': f'http://{ip}:{port}/v1',
+                })
+            if len(endpoints) == 1:
+                endpoints.append({
+                    'kind': 'lan',
+                    'label': '局域网（未探测到 IP）',
+                    'baseUrl': f'http://<本机IP>:{port}/v1',
+                })
+        else:
+            # 本机模式：仅回环（或配置的地址）
+            endpoints.append({
+                'kind': 'loopback',
+                'label': '本机访问',
+                'baseUrl': f'http://{host}:{port}/v1',
+            })
+
+        self.send_json(200, {
+            'host': host,
+            'port': port,
+            'alias': alias,
+            'sk': sk,
+            'requireSk': need_sk,
+            'endpoints': endpoints,
+            'note': ('绑定 0.0.0.0 时局域网可访问，客户端用对应 IP 替换 baseURL；'
+                     'SK 必须开启校验' if host == '0.0.0.0'
+                     else '仅本机可访问；如需局域网使用请把监听地址改为 0.0.0.0'),
+        })
 
     # ── 环境安装（检查 / 装依赖 / 下模型）──
     def handle_env_check(self):
@@ -1347,6 +1480,21 @@ button:hover{background:#2ea043}
 #msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
 .ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
 .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+/* 接入信息卡片 */
+#epCards{margin:12px 0}
+.ep-card{background:#0d1117;border:1px solid #30363d;border-radius:6px;
+  padding:12px;margin-bottom:10px}
+.ep-card .ep-label{font-size:11px;color:#6e7681;margin-bottom:6px}
+.ep-card .ep-row{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.ep-card .ep-row:last-child{margin-bottom:0}
+.ep-card .ep-key{font-size:11px;color:#6e7681;min-width:52px}
+.ep-card input{flex:1;font-family:ui-monospace,monospace;font-size:12px;
+  padding:6px 8px;background:#161b22;border:1px solid #30363d;border-radius:4px;
+  color:#79c0ff;margin:0}
+.copy-btn{padding:5px 12px;font-size:11px;background:#21262d;border:1px solid #30363d;
+  border-radius:4px;color:#c9d1d9;cursor:pointer;white-space:nowrap;margin:0}
+.copy-btn:hover{background:#30363d;border-color:#58a6ff}
+.copy-btn.done{background:#238636;border-color:#238636;color:#fff}
 /* 环境状态条 */
 #envBar{margin:16px 0;padding:14px;border-radius:6px;border:1px solid #30363d;
   background:#161b22;font-size:13px}
@@ -1406,10 +1554,21 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 </div>
 
 <h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
-<div class="hint">本代理对客户端暴露 OpenAI 兼容端点。客户端配置：<br>
-  · <b>baseURL</b> → 下方监听地址 + <code>/v1</code><br>
-  · <b>apiKey</b>  → 下方接入密钥（若开启校验）<br>
-  · <b>model</b>   → <code>aspnmy/glassbox-20261114</code>（别名，内部会用工作模型）</div>
+<div class="hint">本代理对客户端暴露 OpenAI 兼容端点。<b>点右侧按钮可直接复制</b>到客户端配置。</div>
+
+<div id="epCards">
+  <div class="hint" style="padding:10px 0">正在读取接入信息…</div>
+</div>
+
+<div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin:10px 0">
+  <b style="color:#8b949e">配置说明</b>：<br>
+  · <b>baseURL</b> → 上方复制的地址<br>
+  · <b>apiKey</b>  → 上方复制的密钥（若开启了强制校验）<br>
+  · <b>model</b>   → 上方复制的别名，内部会自动切到工作模型<br>
+  <br>
+  <b style="color:#f0883e">局域网提示</b>：监听地址选 <code>0.0.0.0</code> 时，
+  会同时列出本机回环地址与局域网 IP 地址；其他机器用局域网 IP 那条。
+</div>
 
 <div class="row">
   <div>
@@ -1638,6 +1797,107 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <script>
 function $(id){return document.getElementById(id)}
+// ── 接入信息（baseURL / SK 复制）──
+async function loadEndpoint(){
+  try{
+    const r = await fetch('/admin/endpoint');
+    const d = await r.json();
+    renderEndpoint(d);
+  }catch(e){
+    $('epCards').innerHTML =
+      '<div class="hint" style="color:#f85149">读取接入信息失败: '
+      + e.message + '</div>';
+  }
+}
+
+function renderEndpoint(d){
+  const box = $('epCards');
+  let html = '';
+
+  // 每个 baseURL 一张卡片
+  (d.endpoints||[]).forEach((ep, i) => {
+    const id = 'ep'+i;
+    html += '<div class="ep-card">';
+    html += '<div class="ep-label">'+ep.label+'</div>';
+    html += '<div class="ep-row">'
+         +  '<span class="ep-key">baseURL</span>'
+         +  '<input id="'+id+'_url" readonly value="'+ep.baseUrl+'">'
+         +  '<button class="copy-btn" onclick="copyField(&quot;'+id+'_url&quot;,this)">复制</button>'
+         +  '</div>';
+    html += '</div>';
+  });
+
+  // SK 与 model 合并一张卡
+  const skVal = d.sk || '';
+  const skDisplay = d.requireSk
+    ? (skVal ? skVal : '（未设置，请在上方填写）')
+    : '（未开启校验，可留空）';
+  const skReadonly = (d.requireSk && skVal) ? '' : 'readonly';
+
+  html += '<div class="ep-card">';
+  html += '<div class="ep-label">密钥与模型</div>';
+  html += '<div class="ep-row">'
+       +  '<span class="ep-key">apiKey</span>'
+       +  '<input id="ep_sk" readonly value="'+skDisplay+'">'
+       +  '<button class="copy-btn"'
+       +  (d.requireSk && skVal ? '' : ' disabled style="opacity:.4"')
+       +  ' onclick="copyField(&quot;ep_sk&quot;,this)">复制</button>'
+       +  '</div>';
+  html += '<div class="ep-row">'
+       +  '<span class="ep-key">model</span>'
+       +  '<input id="ep_model" readonly value="'+d.alias+'">'
+       +  '<button class="copy-btn" onclick="copyField(&quot;ep_model&quot;,this)">复制</button>'
+       +  '</div>';
+  html += '</div>';
+
+  if(d.note){
+    html += '<div class="hint" style="margin-top:8px">'+d.note+'</div>';
+  }
+
+  box.innerHTML = html;
+}
+
+function copyField(inputId, btn){
+  const el = $(inputId);
+  if(!el) return;
+  const val = el.value || '';
+  if(!val || val.indexOf('（') === 0) {
+    btn.textContent = '无内容';
+    setTimeout(()=>{ btn.textContent='复制'; }, 1200);
+    return;
+  }
+
+  const done = () => {
+    btn.textContent = '已复制';
+    btn.classList.add('done');
+    setTimeout(()=>{
+      btn.textContent = '复制';
+      btn.classList.remove('done');
+    }, 1500);
+  };
+
+  // 优先用 clipboard API（需要 https 或 localhost）
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(val).then(done).catch(()=>{
+      fallbackCopy(el, done);
+    });
+  } else {
+    fallbackCopy(el, done);
+  }
+}
+
+function fallbackCopy(el, done){
+  el.removeAttribute('readonly');
+  el.select();
+  el.setSelectionRange(0, 99999);
+  try{
+    const ok = document.execCommand('copy');
+    if(ok) done();
+  }catch(e){ /* ignore */ }
+  el.setAttribute('readonly','');
+  window.getSelection().removeAllRanges();
+}
+
 // ── 环境安装 ──
 async function loadEnv(){
   try{
@@ -1788,6 +2048,7 @@ async function load(){
 
   toggleSys(); toggleHmode();
   loadEnv();
+  loadEndpoint();
 }
 async function save(){
   let biz={};
@@ -1833,6 +2094,7 @@ async function save(){
 
   m.className='ok';
   m.textContent='配置已保存 → '+d.path;
+  loadEndpoint();          // 刷新接入信息卡片
 
   // host/port 变更 → 提示重启
   if(d.needRestart){
