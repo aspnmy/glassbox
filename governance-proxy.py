@@ -1787,6 +1787,19 @@ button:hover{background:#2ea043}
 #msg{margin-top:14px;font-size:13px;min-height:22px;padding:8px;border-radius:4px}
 .ok{color:#3fb950;background:#0d1a0d}.err{color:#f85149;background:#1a0d0d}
 .tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+/* Tab 导航 */
+#tabBar{display:flex;gap:4px;border-bottom:1px solid #30363d;
+  margin:18px 0 0;padding:0}
+.tab-btn{padding:9px 20px;background:transparent;border:0;
+  border-bottom:2px solid transparent;color:#8b949e;cursor:pointer;
+  font-size:13px;font-family:inherit;margin:0;border-radius:4px 4px 0 0}
+.tab-btn:hover{color:#c9d1d9;background:#161b22}
+.tab-btn.active{color:#58a6ff;border-bottom-color:#58a6ff;background:#161b22}
+.tab-btn .cnt{display:inline-block;font-size:10px;padding:1px 6px;
+  border-radius:8px;background:#1f6feb33;color:#58a6ff;margin-left:6px}
+.tab-btn .cnt.warn{background:#9e6a0333;color:#d29922}
+.tab-pane{display:none;padding-top:4px}
+.tab-pane.active{display:block}
 /* 成本对比 */
 #costSection{margin:20px 0}
 .cost-kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
@@ -1888,6 +1901,9 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <span style="color:#484f58">（日期即版本号，与业务流程无关）</span>
 </div>
 
+<div id="tabBar"><button class="tab-btn active" data-tab="settings" onclick="switchTab('settings')">设置</button><button class="tab-btn" data-tab="cost" onclick="switchTab('cost')">成本对比<span class="cnt" id="costCnt" style="display:none">0</span></button></div>
+
+<div id="paneSettings" class="tab-pane active">
 <div id="envBar" class="warn">
   <div class="row">
     <div class="status" id="envStatus">正在检查环境…</div>
@@ -1903,14 +1919,6 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <label>模型下载地址 <span class="en">modelUrl</span></label>
   <input id="envUrl" placeholder="留空用默认 HuggingFace 源；可填内网镜像或 file:// 路径">
   <div class="hint">约 596 MB。内网环境建议填本地镜像地址，或先把模型放到本地再用 file:// 引用</div>
-</div>
-
-<h2>成本对比 <span class="tag">透明盒核心视图</span></h2>
-<div class="hint">按业务主题统计每次请求的提示词体积：治理前 → 治理后 → 节省比例。
-数据来自真实请求，不是估算值。</div>
-
-<div id="costSection">
-  <div class="hint">正在加载成本数据…</div>
 </div>
 
 <h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
@@ -2155,8 +2163,39 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <button onclick="save()">保存配置</button>
 <div id="msg"></div>
 
+
+</div>
+
+<div id="paneCost" class="tab-pane">
+<h2>成本对比 <span class="tag">透明盒核心视图</span></h2>
+<div class="hint">按业务主题统计每次请求的提示词体积：治理前 → 治理后 → 节省比例。
+数据来自真实请求，不是估算值。</div>
+
+<div id="costSection">
+  <div class="hint">正在加载成本数据…</div>
+</div>
+
+
+</div>
+
 <script>
 function $(id){return document.getElementById(id)}
+// ── Tab 切换 ──
+function switchTab(name){
+  document.querySelectorAll('.tab-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === name);
+  });
+  document.querySelectorAll('.tab-pane').forEach(p => {
+    p.classList.remove('active');
+  });
+  const pane = $('pane' + name.charAt(0).toUpperCase() + name.slice(1));
+  if(pane) pane.classList.add('active');
+
+  // 切到成本页时刷新数据
+  if(name === 'cost') loadCost();
+  try{ localStorage.setItem('glassbox-tab', name); }catch(e){}
+}
+
 // ── 成本对比 ──
 async function loadCost(){
   try{
@@ -2196,6 +2235,18 @@ function miniBars(before, after){
 
 function renderCost(d){
   const box = $('costSection');
+
+  // 更新 tab 上的请求数徽章
+  const badge = $('costCnt');
+  if(badge){
+    const n = (d.total && d.total.requests) || 0;
+    if(n > 0){
+      badge.textContent = n;
+      badge.style.display = 'inline-block';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
 
   if(d.empty){
     box.innerHTML = '<div class="hint" style="padding:14px;'
@@ -2626,7 +2677,11 @@ async function load(){
   toggleSys(); toggleHmode();
   loadEnv();
   loadEndpoint();
-  loadCost();
+
+  // 恢复上次访问的 tab（成本页才拉数据）
+  let tab = 'settings';
+  try{ tab = localStorage.getItem('glassbox-tab') || 'settings'; }catch(e){}
+  switchTab(tab);
 }
 async function save(){
   let biz={};
