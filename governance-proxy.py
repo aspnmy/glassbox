@@ -280,6 +280,45 @@ def session_fingerprint(messages):
 
 
 # ── 用户任务提取 ─────────────────────────────────────────
+# 客户端内部请求特征（不是真实用户任务，不应参与治理统计）
+INTERNAL_PATTERNS = [
+    (r'generate the session title', '会话标题生成'),
+    (r'session title from this json', '会话标题生成'),
+    (r'生成.*会话标题', '会话标题生成'),
+    (r'summarize.*conversation.*title', '会话标题生成'),
+    (r'you are a title generator', '会话标题生成'),
+    (r'write a short title', '会话标题生成'),
+]
+
+
+def detect_internal(text):
+    """识别客户端内部请求。返回 (是否内部, 类型)。"""
+    t = str(text or '').lower()[:300]
+    for pat, kind in INTERNAL_PATTERNS:
+        if __import__('re').search(pat, t):
+            return True, kind
+    return False, ''
+
+
+def system_text_of(messages, maxlen=1200):
+    """取第一条 system/developer 的文本（原始，治理前）。"""
+    if not isinstance(messages, list):
+        return ''
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        if m.get('role') not in ('system', 'developer'):
+            continue
+        c = m.get('content')
+        text = c if isinstance(c, str) else ''
+        if not text and isinstance(c, list):
+            text = '\n'.join(p.get('text', '') for p in c
+                              if isinstance(p, dict) and p.get('text'))
+        if text:
+            return text[:maxlen]
+    return ''
+
+
 def user_text_of(messages):
     if not isinstance(messages, list):
         return ''
@@ -521,12 +560,22 @@ def aggregate_cost(events):
 
     tot_b = tot_a = 0
     biz_map = {}
+    internal_cnt = 0
+    internal_b = internal_a = 0
 
     items = []
     for e in events:
         t = e.get('total') or {}
         b = int(t.get('before') or 0)
         a = int(t.get('after') or 0)
+
+        # 内部请求（会话标题生成等）单独统计，不进业务主题
+        if e.get('isInternal'):
+            internal_cnt += 1
+            internal_b += b
+            internal_a += a
+            continue
+
         tot_b += b
         tot_a += a
 
@@ -585,6 +634,8 @@ def aggregate_cost(events):
             'submit': int(t.get('submit') or 0),
             'coreAdded': int(t.get('coreAdded') or 0),
             'sample': e.get('sample') or {},
+            'isInternal': bool(e.get('isInternal')),
+            'internalKind': e.get('internalKind') or '',
             'model': e.get('model') or '',
             'ms': e.get('ms') or 0,
         })
@@ -621,7 +672,12 @@ def aggregate_cost(events):
             'tokBefore': tok(tot_b), 'tokAfter': tok(tot_a),
             'saved': tot_b - tot_a,
             'pct': round((1 - tot_a / tot_b) * 100, 1) if tot_b else 0,
-            'requests': len(events),
+            'requests': len(events) - internal_cnt,
+        },
+        'internal': {
+            'requests': internal_cnt,
+            'before': internal_b, 'after': internal_a,
+            'note': '客户端内部请求（会话标题生成等），不参与业务治理统计',
         },
         'byBiz': by_biz,
         'items': items[:100],
@@ -938,6 +994,8 @@ class Handler(BaseHTTPRequestHandler):
         raw_tools = body.get('tools') or []
         cost_sys0, cost_hist0 = split_units(raw_messages)
         cost_tools0 = units_of(raw_tools)
+        # 治理前的原始系统提示词（供面板对比展示）
+        sys_before_text = system_text_of(raw_messages, 1200)
 
         messages = clean_messages(body.get('messages'), gov)
 
@@ -1110,11 +1168,15 @@ class Handler(BaseHTTPRequestHandler):
         tot_after = cost_sys1 + (cost_tools1 - core_units) + cost_hist1
         tot_submit = cost_sys1 + cost_tools1 + cost_hist1
 
+        internal_hit, internal_kind = detect_internal(task)
+
         record({
             'at': int(time.time() * 1000),
             'ev': 'cost',
             'session': sid,
             'task': (task or '')[:120],
+            'isInternal': internal_hit,
+            'internalKind': internal_kind,
             'preset': gov.get('preset', 'all'),
             'system': c_sys,
             'tools': c_tools,
@@ -1124,11 +1186,22 @@ class Handler(BaseHTTPRequestHandler):
                       'coreAdded': core_units},
             'ms': elapsed,
             'model': cfg['working']['model'],
-            # 保留治理后的实际提示词片段（供人工核对）
+            # 提示词样本（清晰区分 system 与 user）
             'sample': {
-                'systemAfter': (gov.get('systemPrompt') or '')[:400]
-                    if c_sys['mode'] == 'replace' else '',
-                'task': (task or '')[:300],
+                # 系统提示词：治理前 → 治理后
+                'systemBefore': sys_before_text,
+                'systemAfter': (gov.get('systemPrompt') or '')
+                    if c_sys['mode'] == 'replace' else sys_before_text,
+                'systemBeforeUnits': cost_sys0,
+                'systemAfterUnits': cost_sys1,
+                'systemMode': c_sys['mode'],
+                # 用户提问（真实任务，不会被治理改动）
+                'userQuestion': ('' if internal_hit else (task or ''))[:600],
+                'userUnits': cost_hist0,
+                # 内部请求标记
+                'isInternal': internal_hit,
+                'internalKind': internal_kind,
+                'rawTask': (task or '')[:300],
                 'indexUnits': (history_note or {}).get('indexUnits', 0),
             },
         })
@@ -2743,6 +2816,17 @@ function renderCost(d){
        +  '同口径 = 只对比客户端原有内容（系统提示词 + 工具 + 历史）。'
        +  '代理注入的 <code>rag_*</code> 核心工具属于新增能力，单独列出不计入节省。</div>';
 
+  // 内部请求提示
+  if(d.internal && d.internal.requests > 0){
+    html += '<div class="hint" style="margin-top:6px;padding:8px 10px;'
+         +  'background:#1a1500;border-left:2px solid #d29922;border-radius:4px">'
+         +  '<b style="color:#d29922">已排除 '
+         +  d.internal.requests + ' 次客户端内部请求</b>'
+         +  '（会话标题生成等，' + fmtNum(d.internal.before) + ' → '
+         +  fmtNum(d.internal.after) + ' 单位）。'
+         +  '这些不是真实用户任务，不参与业务治理统计。</div>';
+  }
+
   // ── 总节省条 ──
   const keepPct = t.before > 0 ? (t.after / t.before * 100) : 0;
   html += '<div class="bar-row">';
@@ -2804,7 +2888,12 @@ function renderCost(d){
          +  when + '</span>';
     html += '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;'
          +  'white-space:nowrap">' + (it.task || '(无任务文本)') + '</span>';
-    html += '<span class="tag-mode">' + it.biz + '</span>';
+    if(it.isInternal){
+      html += '<span class="tag-mode" style="background:#9e6a0333;'
+           +  'color:#d29922">内部请求</span>';
+    } else {
+      html += '<span class="tag-mode">' + it.biz + '</span>';
+    }
     html += '<span style="font-family:ui-monospace;font-size:11px">';
     html += fmtNum(it.tokBefore) + ' <span class="arrow">→</span> '
          +  fmtNum(it.tokAfter) + ' token</span>';
@@ -2856,18 +2945,60 @@ function renderCost(d){
            +  it.session + '</div></div>';
     }
 
-    // 实际提示词
+    // ── 提示词对比（明确区分系统提示词与用户提问）──
     const sm = it.sample || {};
-    if(sm.task){
-      html += '<div class="row2"><div class="k2">实际提问</div><div></div></div>';
-      html += '<div class="prompt-box">'
-           +  (sm.task+'').replace(/</g,'&lt;') + '</div>';
+
+    // 内部请求警告
+    if(it.isInternal || sm.isInternal){
+      html += '<div style="background:#1a1500;border-left:2px solid #d29922;'
+           +  'padding:8px 10px;border-radius:4px;margin:8px 0;font-size:11px">'
+           +  '⚠ 这是客户端内部请求（'
+           +  (it.internalKind || sm.internalKind || '未知') + '），'
+           +  '不是真实用户任务。</div>';
     }
-    if(sm.systemAfter){
-      html += '<div class="row2"><div class="k2">替换后的系统提示词</div>'
-           +  '<div></div></div>';
-      html += '<div class="prompt-box">'
-           +  (sm.systemAfter+'').replace(/</g,'&lt;') + '</div>';
+
+    // ① 系统提示词（被治理的部分）
+    if(sm.systemBefore || sm.systemAfter){
+      const sbU = sm.systemBeforeUnits || 0;
+      const saU = sm.systemAfterUnits || 0;
+      const mode = sm.systemMode || 'keep';
+      const savedPct = sbU > 0 ? Math.round((1 - saU/sbU)*100) : 0;
+
+      html += '<div style="margin-top:12px;font-size:12px;color:#58a6ff;'
+           +  'font-weight:500">① 系统提示词'
+           +  ' <span class="tag-mode">'+mode+'</span>'
+           +  ' <span style="color:#6e7681;font-size:11px">'
+           +  fmtNum(sbU)+' → '+fmtNum(saU)+' 单位'
+           +  (savedPct ? '（省 '+savedPct+'%）' : '') + '</span></div>';
+
+      html += '<div style="font-size:11px;color:#6e7681;margin:6px 0 2px">'
+           +  '客户端原始提交：</div>';
+      html += '<div class="prompt-box" style="max-height:140px;'
+           +  'border-color:#f8514966">'
+           +  (sm.systemBefore||'(无系统提示词)').replace(/</g,'&lt;')
+           +  '</div>';
+
+      html += '<div style="font-size:11px;color:#6e7681;margin:8px 0 2px">'
+           +  '治理后提交：</div>';
+      html += '<div class="prompt-box" style="max-height:140px;'
+           +  'border-color:#3fb95066">'
+           +  (sm.systemAfter||'(无系统提示词)').replace(/</g,'&lt;')
+           +  '</div>';
+    }
+
+    // ② 用户提问（不被治理改动）
+    if(sm.userQuestion){
+      html += '<div style="margin-top:12px;font-size:12px;color:#3fb950;'
+           +  'font-weight:500">② 用户提问'
+           +  ' <span style="color:#6e7681;font-size:11px;font-weight:400">'
+           +  '（原样保留，不做替换）</span></div>';
+      html += '<div class="prompt-box" style="max-height:120px">'
+           +  (sm.userQuestion+'').replace(/</g,'&lt;') + '</div>';
+    } else if(sm.rawTask && !it.isInternal){
+      html += '<div style="margin-top:12px;font-size:12px;color:#3fb950;'
+           +  'font-weight:500">② 用户提问</div>';
+      html += '<div class="prompt-box" style="max-height:120px">'
+           +  (sm.rawTask+'').replace(/</g,'&lt;') + '</div>';
     }
 
     html += '</div></details>';
