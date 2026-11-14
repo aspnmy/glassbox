@@ -1706,11 +1706,11 @@ async function envAction(action){
     const d = await r.json();
 
     if(d.logs){
-      logs.textContent = d.logs.join('\n');
+      logs.textContent = d.logs.join(String.fromCharCode(10));
       logs.scrollTop = logs.scrollHeight;
     }
     if(d.message){
-      logs.textContent += (logs.textContent?'\n':'') + d.message;
+      logs.textContent += (logs.textContent?String.fromCharCode(10):'') + d.message;
     }
 
     prog.textContent = d.ok ? '完成 ✓' : '未完成，请查看日志';
