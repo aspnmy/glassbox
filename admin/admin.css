@@ -482,3 +482,44 @@ html[data-side="mini"] #mainWrap{margin-left:var(--side-w-min)}
 .chat-empty{text-align:center;color:var(--fg-dim);font-size:12px;
   padding:60px 20px;line-height:2}
 .chat-empty b{color:var(--accent);font-size:13px}
+
+
+/* ══════════ 页脚署名 ══════════ */
+#siteFooter{
+  margin:36px 0 8px;padding:18px 0 4px;
+  border-top:1px solid var(--border-soft);
+  text-align:right;line-height:1.9;
+}
+#siteFooter .sf-line{
+  font-size:11px;color:var(--fg-dim);
+}
+#siteFooter .sf-name{
+  color:var(--accent);font-weight:600;font-size:12px;
+  letter-spacing:.3px;
+}
+#siteFooter .sf-sep{
+  color:var(--fg-dark);margin:0 6px;
+}
+#siteFooter .sf-key{
+  display:inline-block;min-width:34px;
+  color:var(--fg-dark);margin-right:8px;
+}
+#siteFooter .sf-val{
+  color:var(--fg-mute);
+  font-family:ui-monospace,monospace;
+}
+#siteFooter .sf-link{
+  color:var(--fg-mute);text-decoration:none;
+  font-family:ui-monospace,monospace;
+  border-bottom:1px dashed transparent;
+  transition:color .12s,border-color .12s;
+}
+#siteFooter .sf-link:hover{
+  color:var(--accent);
+  border-bottom-color:var(--accent);
+}
+
+/* 窄屏左对齐更自然 */
+@media (max-width:760px){
+  #siteFooter{text-align:left}
+}
