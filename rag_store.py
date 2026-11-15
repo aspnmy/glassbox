@@ -151,17 +151,39 @@ CREATE TABLE IF NOT EXISTS meta (
 '''
 
 
-def connect(path=None):
-    p = path or DB_PATH
+# 已初始化的库路径缓存（避免每次连接都执行建表与迁移）
+_INITED = set()
+
+
+def connect(path=None, init=None):
+    """打开数据库连接。
+
+    性能关键：executescript(SCHEMA) 与 _migrate 都是写操作，
+    每次连接都执行会持续抢占写锁。实测面板多次点击后
+    proxy 进程长期持有写锁，导致外部脚本 database is locked。
+
+    现在只在该库首次连接时初始化一次（进程内缓存）。
+
+    init=True  强制初始化
+    init=False 跳过初始化（只读场景）
+    """
+    p = os.path.abspath(path or DB_PATH)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     conn = sqlite3.connect(p, timeout=30)
-    # WAL：读写并发不阻塞（headroom 同样做法）
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
     conn.execute('PRAGMA busy_timeout=30000')
-    conn.executescript(SCHEMA)
-    _migrate(conn)
-    conn.commit()
+
+    need_init = (init is True) or (init is None and p not in _INITED)
+    if need_init:
+        try:
+            conn.executescript(SCHEMA)
+            _migrate(conn)
+            conn.commit()
+            _INITED.add(p)
+        except sqlite3.OperationalError:
+            # 锁冲突时不阻断业务，下次连接再试
+            pass
     return conn
 
 
