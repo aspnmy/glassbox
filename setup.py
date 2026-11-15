@@ -32,8 +32,8 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-import glassbox_deps as DEPS      # noqa: E402
-import glassbox_paths as GP       # noqa: E402
+from core import deps as DEPS      # noqa: E402
+from core import paths as GP       # noqa: E402
 
 
 def hr(t=''):
@@ -97,7 +97,7 @@ def step_model(force=False):
 
     print('  未就绪，开始下载…')
     try:
-        import install as INST
+        from core import install as INST
     except ImportError as e:
         print(f'  ✗ 无法加载 install.py: {e}')
         return False

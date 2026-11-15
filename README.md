@@ -130,21 +130,86 @@ python governance-proxy.py --port 8788
 面板顶部「运行数据位置」会显示当前实际路径，
 「安装依赖到项目」按钮可把系统 Python 里的依赖收进项目。
 
-## 文件结构
+## 目录结构
 
 ```
 glassbox/
-├── governance-proxy.py   主程序（HTTP 服务 + 治理流程）
-├── proxy_config.py       配置读写与校验
-├── rag_store.py          存储层（SQLite，会话隔离 + TTL）
-├── rag_search.py         检索层（BM25 + 向量 + RRF）
-├── embedder.py           向量后端（本地 ONNX / 外部 API）
-├── laya_client.py        laya 决策模型客户端（noul/choice/score）
-├── core_tools.py         核心工具定义与执行器
-└── test-*.py             测试套件
+├── app.py                   桌面窗口（WebView2 / Edge app）
+├── setup.py                 一键安装与迁移检查
+├── reorg.py                 目录重构脚本（一次性，可删）
+├── ver / README.md / .gitignore
+│
+├── core/                    基础层
+│   ├── paths.py             路径解析（数据/模型统一入口）
+│   ├── deps.py              依赖管理（装到 .glassbox/pkgs）
+│   ├── config.py            配置读写与默认值
+│   └── install.py           模型下载与依赖安装
+│
+├── llm/                     模型后端
+│   ├── embedder.py          向量后端统一封装（本地 ONNX / 外部 API）
+│   ├── local_embedder.py    本地 ONNX 推理
+│   ├── laya_client.py       laya 决策模型客户端
+│   └── score_laya.py        laya 打分适配（工具筛选用）
+│
+├── rag/                     RAG 子系统
+│   ├── store.py             SQLite 存储（记录/向量/会话/缓存）
+│   ├── search.py            混合检索（BM25 + 向量 + RRF）
+│   ├── consolidate.py       三层整理（L0 记录 → L1 组 → L2 主题）
+│   ├── score.py             记录方法论价值评分
+│   ├── clean.py             数据清理（噪音/日志/测试残留）
+│   └── compress.py          DSH 会话日志压缩
+│
+├── server/                  服务层
+│   ├── main.py              HTTP 服务与治理流程
+│   └── tools.py             核心工具（rag_*）
+│
+├── admin/                   前端（纯静态，改 UI 不动 Python）
+│   ├── index.html
+│   ├── admin.css            主题变量 + 明暗双套
+│   ├── admin.js             全部前端逻辑
+│   └── static/              logo / favicon / 图标
+│
+├── tools/                   独立工具
+│   └── check_contrast.py    配色对比度检查
+│
+├── tests/                   测试脚本
+│   ├── test_correctness.py  30 主题正确性
+│   ├── test_modes.py        模式对比
+│   ├── test_quadrant.py     四象限测试
+│   ├── test_laya_*.py       laya 相关（6 个）
+│   └── test_int8.py         模型对比
+│
+├── docs/                    文档
+│   └── ARCHIVE.md           归档分支说明
+│
+└── .glassbox/               运行时数据（git 忽略）
+    ├── pkgs/                Python 依赖 141 MB
+    ├── models/              向量模型   596 MB
+    ├── rag.db               RAG 数据库
+    └── proxy-config.json    面板配置
 ```
 
----
+## 快速开始
+
+```bash
+# 首次安装
+python setup.py
+
+# 启动服务
+python server/main.py --port 8788
+
+# 或带桌面窗口
+python app.py
+```
+
+所有模块都自带 `sys.path` 引导，可从任意目录直接运行：
+
+```bash
+python rag/clean.py --stats
+python rag/consolidate.py --session xxx
+python tools/check_contrast.py
+```
+
 
 ## 配置项
 

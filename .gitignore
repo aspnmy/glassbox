@@ -23,6 +23,8 @@ proxy-events.jsonl
 
 # Python
 __pycache__/
+**/__pycache__/
+*.pyo
 *.pyc
 
 # 测试产出

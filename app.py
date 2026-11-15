@@ -44,11 +44,11 @@ sys.path.insert(0, HERE)
 
 # 依赖优先从项目内 .glassbox/pkgs 导入
 try:
-    import glassbox_deps  # noqa: F401
+    from core import deps as _deps   # noqa: F401  注入 .glassbox/pkgs
 except ImportError:
     pass
 
-import glassbox_paths as GP
+from core import paths as GP
 
 STATE_FILE = os.path.join(GP.data_dir(), 'window-state.json')
 DEFAULT_PORT = 8788
@@ -87,7 +87,7 @@ def wait_server(url, timeout=40):
 
 def start_server(port):
     """后台启动代理服务。"""
-    script = os.path.join(HERE, 'governance-proxy.py')
+    script = os.path.join(HERE, 'server', 'main.py')
     log = os.path.join(GP.data_dir(), 'server.log')
     err = os.path.join(GP.data_dir(), 'server.err')
     os.makedirs(GP.data_dir(), exist_ok=True)
