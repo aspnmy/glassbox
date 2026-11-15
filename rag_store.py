@@ -172,7 +172,7 @@ def connect(path=None, init=None):
     conn = sqlite3.connect(p, timeout=30)
     conn.execute('PRAGMA journal_mode=WAL')
     conn.execute('PRAGMA synchronous=NORMAL')
-    conn.execute('PRAGMA busy_timeout=30000')
+    conn.execute('PRAGMA busy_timeout=60000')
 
     need_init = (init is True) or (init is None and p not in _INITED)
     if need_init:

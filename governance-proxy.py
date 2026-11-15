@@ -189,6 +189,11 @@ def detect_lan_ips():
     return real or [ip for ip in ips if ok(ip)]
 GLASSBOX_ALIAS = f'aspnmy/glassbox-{BUILD_DATE}'
 
+# 全局写锁：整理与清理会大量写库，串行化避免 database is locked。
+# 宁可排队等待，也不要让用户看到 500。
+_DB_WRITE_LOCK = threading.Lock()
+
+
 STATS = {
     'requests': 0, 'toolsBefore': 0, 'toolsAfter': 0,
     'bytesBefore': 0, 'bytesAfter': 0,
@@ -1331,6 +1336,13 @@ class Handler(BaseHTTPRequestHandler):
                 'message': '需要 level 或 byScore 参数'}})
             return
 
+        # 串行化写操作：拿不到锁就排队等（最多等 60 秒）
+        got = _DB_WRITE_LOCK.acquire(timeout=60)
+        if not got:
+            self.send_json(503, {'error': {
+                'message': '另一个整理/清理任务正在运行，请稍后重试'}})
+            return
+
         conn = RS.connect()
         try:
             records, _agg, _r = RCL.scan(conn)
@@ -1419,28 +1431,43 @@ class Handler(BaseHTTPRequestHandler):
                 ' SELECT DISTINCT session_id FROM records_v2)')
             conn.commit()
 
+            # VACUUM 需要独占锁，容易与其他连接冲突。
+            # 它只是压缩文件体积，失败不影响已删除的数据 —— 单独兜住。
+            vacuum_ok = False
+            vacuum_err = ''
             if do_vacuum:
                 try:
                     conn.execute('VACUUM')
-                except Exception:
-                    pass
+                    vacuum_ok = True
+                except Exception as ve:
+                    vacuum_err = f'{type(ve).__name__}: {ve}'
+                    log(f'VACUUM 跳过（{vacuum_err}），数据已删除')
 
             left = conn.execute(
                 'SELECT COUNT(*), COALESCE(SUM(units),0) '
                 'FROM records_v2').fetchone()
             log(f'清理 {n} 条，剩余 {left[0]} 条 / {left[1]} 单位')
 
+            msg = f'已清理 {n} 条，剩余 {left[0]} 条'
+            if do_vacuum:
+                msg += '（数据库已压缩）' if vacuum_ok else '（VACUUM 跳过）'
             self.send_json(200, {
                 'ok': True, 'preview': False,
                 'deleted': n, 'byReason': by_reason,
                 'left': {'records': left[0], 'units': left[1]},
-                'message': f'已清理 {n} 条，剩余 {left[0]} 条',
+                'vacuum': {'ok': vacuum_ok, 'error': vacuum_err},
+                'message': msg,
             })
         except Exception as e:
+            log(f'清理失败: {type(e).__name__}: {e}')
             self.send_json(500, {'error': {
                 'message': f'清理失败: {type(e).__name__}: {e}'}})
         finally:
             conn.close()
+            try:
+                _DB_WRITE_LOCK.release()
+            except RuntimeError:
+                pass
 
     # ── RAG 整理（面板按钮触发）──
     def handle_rag_consolidate(self, raw):
@@ -1464,6 +1491,12 @@ class Handler(BaseHTTPRequestHandler):
         except ImportError as e:
             self.send_json(500, {'error': {
                 'message': f'无法加载整理模块: {e}'}})
+            return
+
+        got = _DB_WRITE_LOCK.acquire(timeout=60)
+        if not got:
+            self.send_json(503, {'error': {
+                'message': '另一个整理/清理任务正在运行，请稍后重试'}})
             return
 
         conn = RS.connect()
@@ -1517,10 +1550,15 @@ class Handler(BaseHTTPRequestHandler):
                 'message': f'整理完成：{len(results)} 个会话，耗时 {elapsed}s',
             })
         except Exception as e:
+            log(f'整理失败: {type(e).__name__}: {e}')
             self.send_json(500, {'error': {
                 'message': f'整理失败: {type(e).__name__}: {e}'}})
         finally:
             conn.close()
+            try:
+                _DB_WRITE_LOCK.release()
+            except RuntimeError:
+                pass
 
     # ── RAG 数据浏览与人工打分 ──
     def handle_rag_records(self):
