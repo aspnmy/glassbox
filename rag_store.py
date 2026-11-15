@@ -42,12 +42,18 @@ import sqlite3
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-# 数据目录：优先 GLASSBOX_HOME，其次 ~/.glassbox
-GLASSBOX_HOME = os.environ.get(
-    'GLASSBOX_HOME',
-    os.path.join(os.path.expanduser('~'), '.glassbox'))
 
-DB_PATH = os.path.join(GLASSBOX_HOME, 'rag.db')  # 独立数据目录
+# 数据目录统一由 glassbox_paths 解析：
+#   GLASSBOX_HOME 环境变量 > <项目>/data > ~/.glassbox
+try:
+    import glassbox_paths as _GP
+    GLASSBOX_HOME = _GP.data_dir()
+except ImportError:
+    GLASSBOX_HOME = os.environ.get(
+        'GLASSBOX_HOME',
+        os.path.join(os.path.expanduser('~'), '.glassbox'))
+
+DB_PATH = os.path.join(GLASSBOX_HOME, 'rag.db')
 
 # 默认 TTL
 DEFAULT_TTL_SEC = 24 * 3600          # 空闲 24 小时后过期

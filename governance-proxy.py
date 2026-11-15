@@ -52,6 +52,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+# 依赖优先从 .glassbox/pkgs 导入（复制目录即用）
+try:
+    import glassbox_deps as _DEPS      # noqa: F401  (导入即注入)
+except ImportError:
+    pass
+
 import proxy_config as CFG  # noqa: E402
 import rag_store as RS  # noqa: E402
 import rag_search as RG  # noqa: E402
@@ -961,6 +967,10 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/deps':
+            self.handle_deps(None, False)
+        elif p == '/admin/paths':
+            self.handle_paths()
         elif p == '/admin/laya/probe':
             self.handle_laya_probe()
         elif p == '/admin/embedding/probe':
@@ -999,6 +1009,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
+            return
+        if p == '/admin/deps/install':
+            self.handle_deps(raw, True)
             return
         if p == '/admin/laya/deploy':
             self.handle_laya_deploy(raw)
@@ -1333,6 +1346,71 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── 依赖状态与安装 ──
+    def handle_deps(self, raw, do_install=False):
+        """GET  /admin/deps         查询依赖状态
+           POST /admin/deps/install 安装到 .glassbox/pkgs
+        """
+        try:
+            import glassbox_deps as DEPS
+            if do_install:
+                d0 = DEPS.describe()
+                todo = d0['missing'] or d0['external']
+                if not todo:
+                    self.send_json(200, {
+                        'ok': True, 'installed': [],
+                        'message': '依赖已齐备且都在项目内',
+                        'status': d0})
+                    return
+                log(f'开始安装依赖: {todo}')
+                r = DEPS.install(todo,
+                                 progress=lambda m: log(f'  {m}'))
+                r['status'] = DEPS.describe()
+                log(f'依赖安装结果: {r["message"]}')
+                self.send_json(200 if r['ok'] else 500, r)
+            else:
+                self.send_json(200, DEPS.describe())
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 路径信息 ──
+    def handle_paths(self):
+        """GET /admin/paths —— 返回数据/模型路径，供面板显示。"""
+        try:
+            import glassbox_paths as GP
+            d = GP.describe()
+            # 补充体积与记录数
+            try:
+                import os as _os
+                if _os.path.exists(d['dbPath']):
+                    d['dbSizeMB'] = round(
+                        _os.path.getsize(d['dbPath']) / 1048576, 2)
+                conn = RS.connect()
+                try:
+                    d['records'] = conn.execute(
+                        'SELECT COUNT(*) FROM records_v2').fetchone()[0]
+                finally:
+                    conn.close()
+            except Exception:
+                pass
+            # 模型体积
+            try:
+                import os as _os
+                md = d.get('modelDir') or ''
+                if _os.path.isdir(md):
+                    tot = 0
+                    for root, _dirs, files in _os.walk(md):
+                        for f in files:
+                            tot += _os.path.getsize(_os.path.join(root, f))
+                    d['modelSizeMB'] = round(tot / 1048576, 1)
+            except Exception:
+                pass
+            self.send_json(200, d)
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
 
     # ── laya 部署参数保存 ──
     def handle_laya_deploy(self, raw):
@@ -3073,6 +3151,12 @@ button:hover{background:#2ea043}
 .score-btn.clear{background:#21262d}
 .score-cur{font-size:12px;color:#3fb950;font-family:ui-monospace;
   margin-left:6px;min-width:50px}
+#pathsBar{background:#0d1117;border:1px solid #1f3a5f;border-radius:6px;
+  padding:12px 14px;margin:0 0 18px 0}
+#pathsBar .k{display:inline-block;min-width:88px;color:#6e7681}
+#pathsBar .v{color:#79c0ff}
+#pathsBar .ok{color:#3fb950}
+#pathsBar .warn{color:#d29922}
 #autoScoreBar{background:#0d1117;border:1px solid #1f3a5f;border-radius:6px;
   padding:14px;margin:12px 0}
 #autoScoreBar .row2{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
@@ -3250,6 +3334,29 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <label for="envUrl">模型下载地址 <span class="en">modelUrl</span></label>
   <input id="envUrl" placeholder="留空用默认 HuggingFace 源；可填内网镜像或 file:// 路径">
   <div class="hint">约 596 MB。内网环境建议填本地镜像地址，或先把模型放到本地再用 file:// 引用</div>
+</div>
+
+<div id="pathsBar">
+  <div style="display:flex;justify-content:space-between;align-items:center;
+    margin-bottom:8px">
+    <b style="font-size:12px;color:#58a6ff">运行数据位置</b>
+    <span class="hint" style="margin:0">所有依赖都在项目目录内，可整体迁移</span>
+  </div>
+  <div id="pathsInfo" style="font-size:11px;line-height:1.9;
+    font-family:ui-monospace,monospace;color:#8b949e">
+    加载中…
+  </div>
+  <div id="depsInfo" style="font-size:11px;line-height:1.9;
+    font-family:ui-monospace,monospace;color:#8b949e;margin-top:10px;
+    padding-top:10px;border-top:1px solid #21262d">
+    依赖检查中…
+  </div>
+  <div style="margin-top:8px;display:flex;gap:8px">
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px"
+            onclick="loadDeps()">刷新依赖状态</button>
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+            background:#21262d" onclick="installDeps()">安装依赖到项目</button>
+  </div>
 </div>
 
 <h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
@@ -5042,6 +5149,96 @@ async function saveLayaDeploy(){
   }catch(e){ alert('保存失败: ' + e.message); }
 }
 
+async function loadPaths(){
+  var box = $('pathsInfo');
+  if(!box) return;
+  try{
+    var r = await fetch('/admin/paths');
+    var d = await r.json();
+    if(d.error){ box.textContent = '读取失败: ' + d.error.message; return; }
+    var html = '';
+    html += '<span class="k">数据目录</span><span class="v">'
+         + (d.dataDir || '') + '</span>';
+    if(d.dataInProject) html += ' <span class="ok">\u2713 项目内</span>';
+    else html += ' <span class="warn">\u26a0 项目外</span>';
+    html += '<br><span class="k">数据库</span><span class="v">'
+         + (d.dbPath || '') + '</span>';
+    if(d.dbExists){
+      html += ' <span class="ok">' + (d.dbSizeMB || 0) + ' MB';
+      if(d.records != null) html += ' \u00b7 ' + d.records + ' 条';
+      html += '</span>';
+    } else {
+      html += ' <span class="warn">未创建</span>';
+    }
+    html += '<br><span class="k">向量模型</span><span class="v">'
+         + (d.modelDir || '') + '</span>';
+    if(d.modelReady){
+      html += ' <span class="ok">\u2713 ' + (d.modelSizeMB || 0) + ' MB</span>';
+    } else {
+      html += ' <span class="warn">未安装</span>';
+    }
+    html += '<br><span class="k">项目根</span><span class="v">'
+         + (d.projectDir || '') + '</span>';
+    box.innerHTML = html;
+  }catch(e){
+    box.textContent = '读取失败: ' + e.message;
+  }
+}
+
+async function loadDeps(){
+  var box = $('depsInfo');
+  if(!box) return;
+  try{
+    var r = await fetch('/admin/deps');
+    var d = await r.json();
+    if(d.error){ box.textContent = '检查失败: ' + d.error.message; return; }
+    var html = '<span class="k">依赖</span>';
+    if(d.allInProject){
+      html += '<span class="ok">\u2713 全部在项目内（可复制目录迁移）</span>';
+    } else if(d.allOk){
+      html += '<span class="warn">\u26a0 有依赖在项目外，迁移会丢</span>';
+    } else {
+      html += '<span style="color:#f85149">\u2717 缺少: ' + d.missing.join(', ') + '</span>';
+    }
+    html += '<br><span class="k">包目录</span><span class="v">'
+         + (d.pkgsDir || '') + '</span>';
+    html += '<br><span class="k">Python</span>'
+         + (d.pythonVersion || '') + ' \u00b7 ' + (d.python || '');
+    html += '<br><span class="k">清单</span>';
+    (d.deps || []).forEach(function(it){
+      var tag = it.inProject ? '\u2713项目内'
+              : (it.ok ? '\u26a0项目外' : '\u2717缺失');
+      var col = it.inProject ? '#3fb950'
+              : (it.ok ? '#d29922' : '#f85149');
+      html += ' <span style="color:' + col + '">' + it.pip + '(' + tag + ')</span>';
+    });
+    box.innerHTML = html;
+  }catch(e){
+    box.textContent = '检查失败: ' + e.message;
+  }
+}
+
+async function installDeps(){
+  var box = $('depsInfo');
+  if(!confirm('将把依赖安装到 .glassbox/pkgs（约 150MB，需数分钟）。\n'
+    + '这样整个项目目录可以复制迁移。继续？')) return;
+  box.innerHTML = '<span class="warn">安装中，请稍候（可能需几分钟）…</span>';
+  try{
+    var r = await fetch('/admin/deps/install', {method:'POST'});
+    var d = await r.json();
+    if(d.ok){
+      box.innerHTML = '<span class="ok">\u2713 ' + (d.message || '安装完成')
+        + '</span>';
+      setTimeout(loadDeps, 800);
+    } else {
+      box.innerHTML = '<span style="color:#f85149">\u2717 '
+        + (d.message || '安装失败') + '</span>';
+    }
+  }catch(e){
+    box.innerHTML = '<span style="color:#f85149">安装失败: ' + e.message + '</span>';
+  }
+}
+
 async function probeLaya(){
   var box = $('lyStatus');
   box.innerHTML = '<div class="hint">探测中…</div>';
@@ -5244,6 +5441,8 @@ async function load(){
   toggleSys(); toggleHmode();
   loadEnv();
   loadEndpoint();
+  loadPaths();
+  loadDeps();
 
   // 恢复上次访问的 tab（成本页才拉数据）
   let tab = 'settings';

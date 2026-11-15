@@ -52,9 +52,20 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-GLASSBOX_HOME = os.environ.get(
-    'GLASSBOX_HOME',
-    os.path.join(os.path.expanduser('~'), '.glassbox'))
+
+# 路径统一由 glassbox_paths 解析：模型装到 <项目>/models/
+try:
+    import glassbox_paths as _GP
+    GLASSBOX_HOME = _GP.data_dir()
+    _MODEL_DIR = _GP.model_dir()
+except ImportError:
+    GLASSBOX_HOME = os.environ.get(
+        'GLASSBOX_HOME',
+        os.path.join(os.path.expanduser('~'), '.glassbox'))
+    _MODEL_DIR = os.path.join(
+        GLASSBOX_HOME, 'models', 'qwen3-embedding', 'onnx-community',
+        'Qwen3-Embedding-0.6B-ONNX', 'master')
+
 STATE_FILE = os.path.join(GLASSBOX_HOME, 'install-state.json')
 
 # 依赖包（import 名 → pip 名）
@@ -65,9 +76,7 @@ DEPS = [
 ]
 
 # 模型文件清单（相对模型根目录）
-MODEL_ROOT = os.path.join(
-    GLASSBOX_HOME, 'models', 'qwen3-embedding', 'onnx-community',
-    'Qwen3-Embedding-0.6B-ONNX', 'master')
+MODEL_ROOT = _MODEL_DIR
 
 MODEL_FILES = [
     ('config.json', 'config.json'),

@@ -46,15 +46,31 @@ import json
 import os
 import sys
 
+# 依赖优先从 .glassbox/pkgs 导入（复制目录即用）
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+try:
+    import glassbox_deps as _DEPS      # noqa: F401  (导入即注入 pkgs 路径)
+except ImportError:
+    pass
+
 HERE = os.path.dirname(os.path.abspath(__file__))
-# 数据目录：优先 GLASSBOX_HOME，模型默认放 <GLASSBOX_HOME>/models
-GLASSBOX_HOME = os.environ.get(
-    'GLASSBOX_HOME',
-    os.path.join(os.path.expanduser('~'), '.glassbox'))
-MODEL_DIR = os.environ.get(
-    'GLASSBOX_MODEL_DIR',
-    os.path.join(GLASSBOX_HOME, 'models', 'qwen3-embedding',
-                 'onnx-community', 'Qwen3-Embedding-0.6B-ONNX', 'master'))
+
+# 路径解析统一交给 glassbox_paths：
+#   优先 <项目>/models/...，回退 ~/.glassbox/models/...
+try:
+    import glassbox_paths as _GP
+    MODEL_DIR = _GP.model_dir()
+    GLASSBOX_HOME = _GP.data_dir()
+except ImportError:
+    GLASSBOX_HOME = os.environ.get(
+        'GLASSBOX_HOME',
+        os.path.join(os.path.expanduser('~'), '.glassbox'))
+    MODEL_DIR = os.environ.get(
+        'GLASSBOX_MODEL_DIR',
+        os.path.join(GLASSBOX_HOME, 'models', 'qwen3-embedding',
+                     'onnx-community', 'Qwen3-Embedding-0.6B-ONNX', 'master'))
 
 # Qwen3-Embedding 官方建议的 query 指令前缀
 QUERY_INSTRUCT = ('Instruct: Given a web search query, retrieve relevant '

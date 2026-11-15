@@ -17,15 +17,32 @@ import re
 import time
 
 # 数据目录：优先 GLASSBOX_HOME，其次 ~/.glassbox
-GLASSBOX_HOME = os.environ.get(
-    'GLASSBOX_HOME',
-    os.path.join(os.path.expanduser('~'), '.glassbox'))
+# 数据目录统一由 glassbox_paths 解析：
+#   GLASSBOX_HOME 环境变量 > <项目>/data > ~/.glassbox
+try:
+    import glassbox_paths as _GP
+    GLASSBOX_HOME = _GP.data_dir()
+except ImportError:
+    GLASSBOX_HOME = os.environ.get(
+        'GLASSBOX_HOME',
+        os.path.join(os.path.expanduser('~'), '.glassbox'))
 CONFIG_DIR = GLASSBOX_HOME
 CONFIG_PATH = os.path.join(CONFIG_DIR, 'proxy-config.json')
-# 可选的本地凭据文件（用于首次填充 SK，找不到也不影响）
-CRED_PATH = os.environ.get(
-    'GLASSBOX_CRED',
-    os.path.join(os.path.expanduser('~'), '.dsh', '.credentials.yaml'))
+# 可选的本地凭据文件（用于首次填充 SK，找不到也不影响）。
+# 优先项目内 .glassbox/credentials.yaml，其次旧的 DSH 位置；
+# 都找不到就完全跳过 —— 不影响独立使用。
+def _cred_path():
+    env = os.environ.get('GLASSBOX_CRED')
+    if env:
+        return env
+    local = os.path.join(GLASSBOX_HOME, 'credentials.yaml')
+    if os.path.exists(local):
+        return local
+    legacy = os.path.join(os.path.expanduser('~'), '.dsh', '.credentials.yaml')
+    return legacy if os.path.exists(legacy) else ''
+
+
+CRED_PATH = _cred_path()
 
 DEFAULTS = {
     # ── 本代理自身（客户端接入鉴权）──
@@ -72,7 +89,7 @@ DEFAULTS = {
         # remote 外部 OpenAI 兼容 API（无需本地模型）
         # auto   优先本地，本地不可用回退 remote
         'provider': 'local',
-        'modelDir': '',          # 空 = 自动检测 <GLASSBOX_HOME>/models/...
+        'modelDir': '',          # 空 = 自动检测 <项目>/models/ 或 ~/.glassbox/models/
         'dim': 1024,
         'enabled': True,
         # ── 外部 API（provider=remote 或 auto 回退时使用）──
@@ -201,21 +218,20 @@ def mask_sk(sk):
 
 def detect_embedding_dir():
     """自动检测本机向量模型目录。"""
-    candidates = [
-        os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            'models', 'qwen3-embedding', 'onnx-community',
-            'Qwen3-Embedding-0.6B-ONNX', 'master'),
-        os.path.join(
-            os.environ.get('DSH_HOME', os.path.expanduser('~/.dsh')),
-            'skills', 'auto-skill-memory-index-rebuild', 'models',
-            'qwen3-embedding', 'onnx-community',
-            'Qwen3-Embedding-0.6B-ONNX', 'master'),
-    ]
-    for p in candidates:
+    # 统一由 glassbox_paths 解析：项目内 .glassbox/models 优先
+    try:
+        import glassbox_paths as GP
+        p = GP.model_dir()
         need = os.path.join(p, 'onnx', 'model_quantized.onnx')
         if os.path.exists(need):
             return p
+        # 量化版不存在时，检查是否有其他 onnx
+        onnx_dir = os.path.join(p, 'onnx')
+        if os.path.isdir(onnx_dir) and any(
+                f.endswith('.onnx') for f in os.listdir(onnx_dir)):
+            return p
+    except Exception:
+        pass
     return ''
 
 

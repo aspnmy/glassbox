@@ -1,15 +1,29 @@
-# 数据文件（不提交）
+# ═══════════════════════════════════════════════
+# 运行时依赖全部在 .glassbox/ 下（随项目迁移，但不入库）
+#   .glassbox/models/            向量模型 596MB（按需下载）
+#   .glassbox/rag.db             RAG 数据库
+#   .glassbox/proxy-config.json  面板配置
+#   .glassbox/proxy-events.jsonl 审计日志
+# ═══════════════════════════════════════════════
+.glassbox/
+
+# 旧位置（兼容期残留）
+data/
+models/
 rag.db
 rag.db-wal
 rag.db-shm
+rag.db.*.bak
+rag.db.before-restore
 install-state.json
+proxy-config.json
+proxy-events.jsonl
 *.log
 *.err
+
+# Python
 __pycache__/
 *.pyc
-
-# 模型（数百 MB，按需下载）
-models/
 
 # 测试产出
 correctness-*.json
@@ -25,8 +39,6 @@ index-*.json
 # 临时脚本
 _*.py
 
-
 # 杂项
 *.jpg
 *.png
-

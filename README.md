@@ -80,6 +80,56 @@ python governance-proxy.py
 
 ---
 
+## 安装与迁移
+
+所有依赖都在项目主目录的 `.glassbox/` 下，**复制整个目录即可迁移**，
+无需在目标机器重新安装。
+
+```
+glassbox/
+├── governance-proxy.py          代理主程序
+├── glassbox_paths.py            路径解析（统一入口）
+├── glassbox_deps.py             依赖自检与安装
+├── setup.py                     一键安装
+└── .glassbox/                   全部运行时依赖（git 忽略）
+    ├── pkgs/                    Python 依赖  141 MB
+    ├── models/                  向量模型     596 MB
+    ├── rag.db                   RAG 数据库
+    ├── proxy-config.json        面板配置
+    └── proxy-events.jsonl       审计日志
+```
+
+### 首次安装
+
+```bash
+python setup.py            # 检查并安装缺少的部分
+python setup.py --check    # 只检查不安装
+```
+
+### 迁移到另一台机器
+
+```bash
+# 直接复制整个目录
+scp -r glassbox/ other-host:/path/
+
+# 目标机验证
+cd /path/glassbox
+python setup.py --check
+python governance-proxy.py --port 8788
+```
+
+**唯一要求**：目标机 Python 主次版本相同（如 3.13），
+因为 `onnxruntime` 含原生扩展。
+
+### 依赖优先级
+
+1. 环境变量 `GLASSBOX_HOME` / `GLASSBOX_MODEL_DIR`（显式指定）
+2. 项目内 `.glassbox/`（默认，推荐）
+3. `~/.glassbox/`（旧位置，仅作兼容回退）
+
+面板顶部「运行数据位置」会显示当前实际路径，
+「安装依赖到项目」按钮可把系统 Python 里的依赖收进项目。
+
 ## 文件结构
 
 ```
