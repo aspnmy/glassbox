@@ -21,3 +21,7 @@ test.err
 # 生成的索引表
 index-*.md
 index-*.json
+
+# 临时脚本
+_*.py
+
