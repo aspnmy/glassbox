@@ -1771,15 +1771,24 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 转发工作模型（含本组件工具调用循环）──
     def forward(self, cfg, body, session_id='', dry=False):
+        """转发工作模型，支持流式与非流式。
+
+        stream=true  → SSE 逐块转发，正确发 finish_reason 与 [DONE]
+        stream=false → 一次性 JSON
+        """
         wk = cfg['working']
         url = wk['url'].rstrip('/')
         if not url.endswith('/v1'):
             url += '/v1'
         url += '/chat/completions'
 
+        want_stream = bool(body.get('stream'))
         msgs = list(body.get('messages') or [])
         tools = body.get('tools') or []
-        max_rounds = 4          # 工具调用最多轮次，防无限循环
+        # 工具调用最多轮次：每轮是一次完整的模型请求。
+        # 核心工具需要「执行 → 回灌 → 再请求」，至少 2 轮；
+        # 留 6 轮余量应付多工具链式调用。
+        max_rounds = 6
         rnd = 0
 
         while rnd < max_rounds:
@@ -1788,30 +1797,41 @@ class Handler(BaseHTTPRequestHandler):
                 'model': wk['model'],
                 'messages': msgs,
                 'temperature': body.get('temperature', 0),
-                'stream': False,
+                # 始终向上游要流式：即使客户端要非流式，
+                # 我们也需要增量来判断 tool_calls，最后再聚合返回。
+                'stream': True,
             }
             if tools:
                 payload['tools'] = tools
             if body.get('max_tokens'):
                 payload['max_tokens'] = body['max_tokens']
+            # 始终要求用量统计：非流式客户端也需要 usage，
+            # 且成本追踪依赖它（上游只在 stream 模式下返回 usage）。
+            so = dict(body.get('stream_options') or {})
+            so['include_usage'] = True
+            payload['stream_options'] = so
 
             data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
-            headers = {'Content-Type': 'application/json'}
+            headers = {
+                'Content-Type': 'application/json',
+                'Accept': 'text/event-stream',
+            }
             if wk.get('sk'):
                 headers['Authorization'] = 'Bearer ' + wk['sk']
 
             req = urllib.request.Request(url, data=data, method='POST',
                                         headers=headers)
             try:
-                with urllib.request.urlopen(req, timeout=wk['timeoutMs'] / 1000) as r:
-                    resp = json.loads(r.read().decode('utf-8', 'replace'))
+                upstream = urllib.request.urlopen(
+                    req, timeout=wk['timeoutMs'] / 1000)
             except urllib.error.HTTPError as e:
+                detail = e.read()[:2000]
                 with STATS_LOCK_UPDATE() as s_:
                     s_['errors'] += 1
-                detail = e.read()[:2000]
                 log(f'工作模型 HTTP {e.code}: {detail[:200]}')
                 self.send_raw(e.code, detail,
-                              e.headers.get('content-type', 'application/json'))
+                              e.headers.get('content-type',
+                                            'application/json'))
                 return
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 with STATS_LOCK_UPDATE() as s_:
@@ -1821,67 +1841,320 @@ class Handler(BaseHTTPRequestHandler):
                     'message': f'working model unreachable: {e}'}})
                 return
 
-            choice = (resp.get('choices') or [{}])[0]
-            msg = choice.get('message') or {}
-            tool_calls = msg.get('tool_calls') or []
+            # ── 逐块读上游 SSE ──
+            acc_text = []          # 累积正文
+            acc_calls = {}         # 累积 tool_calls: index -> {id,name,args}
+            finish = None
+            usage = None
+            role_sent = False
 
-            # 无工具调用 → 正常返回
+            streamed_any = False   # 是否已向客户端吐过内容
+            pending_out = []       # 客户端非流式时，先缓存起来
+
+            started_sse = False
+
+            def _ensure_sse():
+                """首次输出前切到 SSE 响应头。"""
+                nonlocal started_sse, streamed_any
+                if started_sse:
+                    return
+                started_sse = True
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream; '
+                                                'charset=utf-8')
+                self.send_header('Cache-Control', 'no-cache')
+                self.send_header('Connection', 'keep-alive')
+                self.send_header('X-Accel-Buffering', 'no')
+                self.end_headers()
+
+            def _emit(obj):
+                """向客户端发一条 SSE 事件（仅流式模式）。"""
+                nonlocal streamed_any
+                if not want_stream:
+                    pending_out.append(obj)
+                    return
+                _ensure_sse()
+                try:
+                    chunk = 'data: ' + json.dumps(
+                        obj, ensure_ascii=False) + '\n\n'
+                    self.wfile.write(chunk.encode('utf-8'))
+                    self.wfile.flush()
+                    streamed_any = True
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    raise _ClientGone()
+
+            try:
+                for raw_line in upstream:
+                    line = raw_line.decode('utf-8', 'replace').strip()
+                    if not line or line.startswith(':'):
+                        continue
+                    if not line.startswith('data:'):
+                        continue
+                    chunk = line[5:].strip()
+                    if chunk == '[DONE]':
+                        break
+                    try:
+                        ev = json.loads(chunk)
+                    except json.JSONDecodeError:
+                        continue
+
+                    ch = (ev.get('choices') or [{}])[0]
+                    delta = ch.get('delta') or {}
+                    fr = ch.get('finish_reason')
+                    if fr:
+                        finish = fr
+                    if ev.get('usage'):
+                        usage = ev['usage']
+                    # 部分上游把 usage 放在 choices 为空的块里
+                    elif ev.get('object') == 'chat.completion.chunk' \
+                            and not ev.get('choices') and ev.get('usage'):
+                        usage = ev['usage']
+
+                    # 累积正文
+                    txt = delta.get('content')
+                    if txt:
+                        acc_text.append(txt)
+
+                    # 累积 tool_calls（增量分片）
+                    for tc in (delta.get('tool_calls') or []):
+                        idx = tc.get('index', 0)
+                        cur = acc_calls.setdefault(idx, {
+                            'id': '', 'name': '', 'arguments': ''})
+                        if tc.get('id'):
+                            cur['id'] = tc['id']
+                        fn = tc.get('function') or {}
+                        if fn.get('name'):
+                            cur['name'] = fn['name']
+                        if fn.get('arguments'):
+                            cur['arguments'] += fn['arguments']
+
+                    # 无工具调用意图时，实时转发正文给客户端
+                    if want_stream and txt and not acc_calls:
+                        _emit({
+                            'id': ev.get('id') or 'chatcmpl-glassbox',
+                            'object': 'chat.completion.chunk',
+                            'created': ev.get('created') or int(time.time()),
+                            'model': ev.get('model') or wk['model'],
+                            'choices': [{
+                                'index': 0,
+                                'delta': ({'role': 'assistant'}
+                                          if not role_sent else {'content': txt}),
+                                'finish_reason': None,
+                            }],
+                        })
+                        role_sent = True
+
+            except _ClientGone:
+                log('客户端断开，中止本轮转发')
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+                return
+            finally:
+                try:
+                    upstream.close()
+                except Exception:
+                    pass
+
+            # ── 判断工具调用 ──
+            tool_calls = []
+            for idx in sorted(acc_calls):
+                c = acc_calls[idx]
+                if not c['name']:
+                    continue
+                tool_calls.append({
+                    'id': c['id'] or f'call_gb_{idx}',
+                    'type': 'function',
+                    'function': {'name': c['name'],
+                                 'arguments': c['arguments'] or '{}'},
+                })
+
+            # 无工具调用 → 收尾
             if not tool_calls:
-                self.send_json(200, resp)
+                full_text = ''.join(acc_text)
+                if want_stream:
+                    tail = {
+                        'id': 'chatcmpl-glassbox',
+                        'object': 'chat.completion.chunk',
+                        'created': int(time.time()),
+                        'model': wk['model'],
+                        'choices': [{
+                            'index': 0,
+                            'delta': ({'content': full_text}
+                                      if not role_sent and full_text else {}),
+                            'finish_reason': finish or 'stop',
+                        }],
+                    }
+                    if usage:
+                        tail['usage'] = usage
+                    _emit(tail)
+                    # 必须发 [DONE]，客户端靠它结束
+                    _ensure_sse()
+                    try:
+                        self.wfile.write(b'data: [DONE]\n\n')
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    return
+
+                self.send_json(200, {
+                    'id': 'chatcmpl-glassbox',
+                    'object': 'chat.completion',
+                    'created': int(time.time()),
+                    'model': wk['model'],
+                    'choices': [{
+                        'index': 0,
+                        'message': {'role': 'assistant',
+                                    'content': full_text},
+                        'finish_reason': finish or 'stop',
+                    }],
+                    'usage': usage or {},
+                })
                 return
 
-            # 分离：本组件工具 vs 客户端工具
+            # ── 分离核心工具 vs 客户端工具 ──
             core_calls = [tc for tc in tool_calls
-                          if CT.is_core_tool((tc.get('function') or {}).get('name'))]
+                          if CT.is_core_tool(tc['function']['name'])]
             client_calls = [tc for tc in tool_calls
-                           if not CT.is_core_tool((tc.get('function') or {}).get('name'))]
+                            if not CT.is_core_tool(tc['function']['name'])]
 
-            # 若全是客户端工具 → 交回客户端执行（不干预）
             if not core_calls:
+                # 全是客户端工具 → 转交流式 tool_calls
                 log(f'转交客户端执行 {len(client_calls)} 个工具调用')
-                self.send_json(200, resp)
+                self._stream_tool_calls(tool_calls, acc_text, wk, want_stream)
                 return
 
             log(f'代理自执行 {len(core_calls)} 个核心工具'
-                f'（客户端工具 {len(client_calls)} 个转交）')
+                f'（客户端工具 {len(client_calls)} 个）')
 
-            # 执行核心工具
-            msgs.append({'role': 'assistant', 'content': msg.get('content') or '',
-                         'tool_calls': core_calls})
+            # 执行核心工具，结果回灌
+            msgs.append({
+                'role': 'assistant',
+                'content': ''.join(acc_text) or '',
+                'tool_calls': core_calls,
+            })
             for tc in core_calls:
-                fn = tc.get('function') or {}
-                name = fn.get('name')
+                name = tc['function']['name']
                 try:
-                    args = json.loads(fn.get('arguments') or '{}')
+                    args = json.loads(tc['function']['arguments'] or '{}')
                 except json.JSONDecodeError:
                     args = {}
-                result, _is_json = CT.execute(name, args, session_id)
+                result, _ = CT.execute(name, args, session_id)
                 log(f'  {name}({str(args)[:60]}) → '
                     f'{str(result)[:80].replace(chr(10), " ")}')
                 msgs.append({
                     'role': 'tool',
-                    'tool_call_id': tc.get('id') or '',
+                    'tool_call_id': tc['id'],
                     'content': json.dumps(result, ensure_ascii=False)[:8000],
                 })
 
-            # 若有客户端工具，需要交回客户端
             if client_calls:
-                log(f'  同时有 {len(client_calls)} 个客户端工具，交回客户端')
-                resp['choices'][0]['message'] = {
-                    'role': 'assistant',
-                    'content': msg.get('content') or '',
-                    'tool_calls': client_calls,
-                }
-                # 把核心工具结果附加到 content 供客户端参考
-                resp['choices'][0]['message']['content'] = (
-                    (msg.get('content') or '') +
-                    '\n\n[核心工具已执行，结果供参考]')
-                self.send_json(200, resp)
+                log(f'  同时有 {len(client_calls)} 个客户端工具，先转交')
+                self._stream_tool_calls(client_calls, acc_text, wk, want_stream)
                 return
 
-        # 超过轮次上限：返回最后一次
-        log(f'工具调用达 {max_rounds} 轮上限，强制返回')
-        self.send_json(200, resp)
+            # 继续下一轮（核心工具结果已回灌）
+            log(f'  核心工具已执行，发起第 {rnd + 1} 轮请求')
+
+        log(f'工具调用达 {max_rounds} 轮上限')
+        if want_stream:
+            self._ensure_done(wk['model'])
+        else:
+            self.send_json(200, {
+                'id': 'chatcmpl-glassbox',
+                'object': 'chat.completion',
+                'created': int(time.time()),
+                'model': wk['model'],
+                'choices': [{'index': 0,
+                             'message': {'role': 'assistant', 'content': ''},
+                             'finish_reason': 'length'}],
+            })
+
+    def _stream_tool_calls(self, tool_calls, acc_text, wk, want_stream):
+        """把工具调用以流式格式发给客户端。"""
+        if not want_stream:
+            self.send_json(200, {
+                'id': 'chatcmpl-glassbox',
+                'object': 'chat.completion',
+                'created': int(time.time()),
+                'model': wk['model'],
+                'choices': [{
+                    'index': 0,
+                    'message': {
+                        'role': 'assistant',
+                        'content': ''.join(acc_text) or None,
+                        'tool_calls': tool_calls,
+                    },
+                    'finish_reason': 'tool_calls',
+                }],
+            })
+            return
+
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Connection', 'keep-alive')
+        self.end_headers()
+
+        def _w(obj):
+            try:
+                self.wfile.write(
+                    ('data: ' + json.dumps(obj, ensure_ascii=False)
+                     + '\n\n').encode('utf-8'))
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+        base = {'id': 'chatcmpl-glassbox',
+                'object': 'chat.completion.chunk',
+                'created': int(time.time()), 'model': wk['model']}
+
+        # 首块：role + 可能的正文
+        _w({**base, 'choices': [{
+            'index': 0,
+            'delta': {'role': 'assistant',
+                      'content': ''.join(acc_text) or None},
+            'finish_reason': None}]})
+
+        # 每个工具调用一块
+        for i, tc in enumerate(tool_calls):
+            _w({**base, 'choices': [{
+                'index': 0,
+                'delta': {'tool_calls': [{
+                    'index': i, 'id': tc['id'], 'type': 'function',
+                    'function': tc['function']}]},
+                'finish_reason': None}]})
+
+        # 结束块
+        _w({**base, 'choices': [{'index': 0, 'delta': {},
+                                 'finish_reason': 'tool_calls'}]})
+        try:
+            self.wfile.write(b'data: [DONE]\n\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def _ensure_done(self, model):
+        """兜底：发一个空的结束块 + [DONE]。
+
+        注意：不检查 _headers_buffer / _headers_sent，这两个属性在
+        BaseHTTPRequestHandler 上不存在（名字是 _headers_buffer 但
+        仅在 send_response 后才初始化）。直接发即可，失败静默。
+        """
+        try:
+            base = {'id': 'chatcmpl-glassbox',
+                    'object': 'chat.completion.chunk',
+                    'created': int(time.time()), 'model': model,
+                    'choices': [{'index': 0, 'delta': {},
+                                 'finish_reason': 'stop'}]}
+            self.wfile.write(
+                ('data: ' + json.dumps(base, ensure_ascii=False)
+                 + '\n\n').encode('utf-8'))
+            self.wfile.write(b'data: [DONE]\n\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def relay(self, resp):
         ctype = resp.headers.get('content-type', 'application/json')
