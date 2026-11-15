@@ -3547,6 +3547,137 @@ async function viewBody(session, hash){
   }catch(e){ alert('读取失败: ' + e.message); }
 }
 
+function shortSid(s){
+  return String(s||'').replace(/^session-/, '').replace(/^fp-/, '').slice(0, 14);
+}
+
+// ══ 整理 ══
+async function runConsolidate(){
+  const btn = $('clBtn');
+  const st = $('clStatus');
+  const mode = $('clMode').value;
+  const scope = $('clScope').value;
+
+  btn.disabled = true;
+  btn.textContent = '整理中…';
+  st.className = 'show';
+  st.innerHTML = '<div class="line">正在整理，'
+    + (mode === 'llm' ? '模型提炼较慢，请耐心等待…' : '规则提炼，几秒即可…')
+    + '</div>';
+
+  const body = {mode};
+  if(scope) body.session = scope;
+
+  const t0 = Date.now();
+  try{
+    const r = await fetch('/admin/rag/consolidate', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    const el = ((Date.now()-t0)/1000).toFixed(1);
+
+    if(!d.ok){
+      st.innerHTML = '<div class="line err">失败：'
+        + ((d.error && d.error.message) || JSON.stringify(d.error)) + '</div>';
+      return;
+    }
+
+    let html = '<div class="line ok">✓ 完成，耗时 ' + el + 's</div>';
+    (d.results||[]).forEach(x => {
+      if(x.error){
+        html += '<div class="line err">  ' + shortSid(x.session)
+             + ' 失败: ' + x.error + '</div>';
+      } else {
+        html += '<div class="line">  ' + shortSid(x.session)
+             + '  ' + fmtNum(x.origRecords) + '条 → '
+             + x.groups + '组 → ' + x.topics + '主题'
+             + '  压缩 ' + x.ratioGroup + 'x / ' + x.ratioTopic + 'x'
+             + '  (' + (x.method === 'llm' ? '模型' : '规则') + ')</div>';
+      }
+    });
+    st.innerHTML = html;
+
+    loadRagTopics();
+    loadRag(0);
+  }catch(e){
+    st.innerHTML = '<div class="line err">请求失败: ' + e.message + '</div>';
+  }finally{
+    btn.disabled = false;
+    btn.textContent = '开始整理';
+  }
+}
+
+// ══ 清理 ══
+async function runClean(preview){
+  const st = $('clnStatus');
+  const level = $('clnLevel').value;
+  const score = $('clnScore').value;
+
+  if(!preview){
+    const msg = [
+      '将删除不符合「知识」标准的记录。',
+      '',
+      '清理档位：' + level,
+      (score !== '' ? '同时清理评分 ≤' + score + ' 的记录' : ''),
+      '',
+      '删除后不可恢复，确定继续？'
+    ].filter(function(x){ return x !== ''; }).join(String.fromCharCode(10));
+    if(!confirm(msg)) return;
+  }
+
+  st.className = 'show';
+  st.innerHTML = '<div class="line">' + (preview ? '正在预览…' : '正在清理…')
+    + '</div>';
+
+  const body = {level: level, preview: preview};
+  if(score !== '') body.byScore = parseInt(score);
+  if(!preview) body.vacuum = true;
+
+  try{
+    const r = await fetch('/admin/rag/clean', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+
+    if(!d.ok){
+      st.innerHTML = '<div class="line err">失败：'
+        + ((d.error && d.error.message) || JSON.stringify(d.error)) + '</div>';
+      return;
+    }
+
+    let html = '';
+    if(d.preview){
+      html += '<div class="line warn">预览：' + d.message + '</div>';
+      Object.keys(d.byReason || {}).forEach(k => {
+        html += '<div class="line">  ' + k + ': ' + d.byReason[k] + ' 条</div>';
+      });
+      if(d.samples && d.samples.length){
+        html += '<div class="line" style="margin-top:6px">样本：</div>';
+        d.samples.slice(0, 10).forEach(s => {
+          const pv = String(s.preview || '').replace(/</g, '&lt;').slice(0, 40);
+          html += '<div class="line">  [' + s.cat + '] '
+               +  s.units + '字 ' + s.reason + '  ' + pv + '</div>';
+        });
+      }
+    } else {
+      html += '<div class="line ok">✓ ' + d.message + '</div>';
+      Object.keys(d.byReason || {}).forEach(k => {
+        html += '<div class="line">  ' + k + ': ' + d.byReason[k] + ' 条</div>';
+      });
+      if(d.left){
+        html += '<div class="line">  剩余 ' + fmtNum(d.left.records)
+             +  ' 条 / ' + fmtNum(d.left.units) + ' 单位</div>';
+      }
+      setTimeout(function(){ loadRag(0); loadRagTopics(); }, 600);
+    }
+    st.innerHTML = html;
+  }catch(e){
+    st.innerHTML = '<div class="line err">请求失败: ' + e.message + '</div>';
+  }
+}
+
 async function loadRagTopics(){
   const sid = $('rfSession') ? $('rfSession').value : '';
   const p = new URLSearchParams();
