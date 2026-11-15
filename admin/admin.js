@@ -1,4 +1,38 @@
 
+// ══════════ 侧边栏展开/收起 ══════════
+function applySideBar(mode){
+  var mini = (mode === 'mini');
+  document.documentElement.setAttribute('data-side', mini ? 'mini' : 'wide');
+  var btn = document.getElementById('sideToggle');
+  if(btn){
+    btn.textContent = mini ? '\u00bb' : '\u00ab';
+    btn.title = mini ? '展开菜单 (Ctrl+B)' : '收起菜单 (Ctrl+B)';
+  }
+  try{ localStorage.setItem('glassbox-side', mini ? 'mini' : 'wide'); }catch(e){}
+}
+
+function toggleSideBar(){
+  var cur = document.documentElement.getAttribute('data-side');
+  applySideBar(cur === 'mini' ? 'wide' : 'mini');
+}
+
+(function initSideBar(){
+  var saved = null;
+  try{ saved = localStorage.getItem('glassbox-side'); }catch(e){}
+  // 窄屏默认收起
+  if(!saved && window.innerWidth < 960) saved = 'mini';
+  applySideBar(saved || 'wide');
+
+  // Ctrl+B 快捷键
+  document.addEventListener('keydown', function(ev){
+    if((ev.ctrlKey || ev.metaKey) && (ev.key === 'b' || ev.key === 'B')){
+      ev.preventDefault();
+      toggleSideBar();
+    }
+  });
+})();
+
+
 // ══════════ 主题切换 ══════════
 function applyTheme(t){
   var light = (t === 'light');

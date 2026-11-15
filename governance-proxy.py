@@ -3073,16 +3073,29 @@ class Handler(BaseHTTPRequestHandler):
         """
         import mimetypes
 
-        ALLOWED = {'admin.css', 'admin.js'}
+        ALLOWED = {
+            'admin.css', 'admin.js',
+            'logo.png', 'logo-512.png',
+            'favicon.ico', 'apple-touch-icon.png',
+        }
         if name not in ALLOWED:
             self.send_json(404, {'error': {'message': 'not found'}})
             return
 
-        path = os.path.join(ADMIN_DIR, name)
-        try:
-            with open(path, 'rb') as f:
-                data = f.read()
-        except OSError:
+        # 静态资源可能在 admin/static/ 下，也可能直接放 admin/
+        cands = [os.path.join(ADMIN_DIR, 'static', name),
+                 os.path.join(ADMIN_DIR, name)]
+        path = None
+        data = None
+        for c in cands:
+            try:
+                with open(c, 'rb') as f:
+                    data = f.read()
+                path = c
+                break
+            except OSError:
+                continue
+        if data is None:
             self.send_json(404, {'error': {
                 'message': f'静态文件缺失: {name}'}})
             return
@@ -3132,6 +3145,11 @@ class Handler(BaseHTTPRequestHandler):
                             f'/admin/static/admin.css?v={ver}')
         page = page.replace('/admin/static/admin.js',
                             f'/admin/static/admin.js?v={ver}')
+        # 图标也带版本号，换 logo 后能立即生效
+        for icon in ('favicon.ico', 'logo.png',
+                     'apple-touch-icon.png', 'logo-512.png'):
+            page = page.replace(f'/admin/static/{icon}',
+                                f'/admin/static/{icon}?v={ver}')
         html = page.encode('utf-8')
         self.send_response(200)
         self.send_header('content-type', 'text/html; charset=utf-8')
@@ -3192,18 +3210,23 @@ ADMIN_HTML = _load_admin_html()
 # 静态资源版本号：取 admin/ 下文件的最大 mtime。
 # 文件一改，URL 里的 ?v= 就变，浏览器必然重新拉取。
 # 这样既可长期缓存（同版本命中缓存），又不会用到旧文件。
-_ASSET_FILES = ('index.html', 'admin.css', 'admin.js')
+_ASSET_FILES = ('index.html', 'admin.css', 'admin.js',
+                'logo.png', 'favicon.ico',
+                'apple-touch-icon.png', 'logo-512.png')
 
 
 def asset_version():
     ver = 0
     for f in _ASSET_FILES:
-        try:
-            mt = int(os.path.getmtime(os.path.join(ADMIN_DIR, f)))
-            if mt > ver:
-                ver = mt
-        except OSError:
-            pass
+        for sub in ('static', ''):
+            p = os.path.join(ADMIN_DIR, sub, f) if sub else os.path.join(ADMIN_DIR, f)
+            try:
+                mt = int(os.path.getmtime(p))
+                if mt > ver:
+                    ver = mt
+                break
+            except OSError:
+                continue
     return str(ver or 1)
 
 

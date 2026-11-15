@@ -1,8 +1,13 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>GlassBox · 提示词透明盒 · 配置面板</title>  <link rel="stylesheet" href="/admin/static/admin.css">
+<html><head><meta charset="utf-8"><title>GlassBox · 提示词透明盒 · 配置面板</title>
+<link rel="icon" href="/admin/static/favicon.ico" sizes="any">
+<link rel="icon" type="image/png" href="/admin/static/logo.png">
+<link rel="apple-touch-icon" href="/admin/static/apple-touch-icon.png">
+<meta name="theme-color" content="#0d1117">
+<link rel="stylesheet" href="/admin/static/admin.css">
 </head><body>
-<button id="themeToggle" onclick="toggleTheme()">☀ 浅色</button>
-
+<div id="mainWrap">
+<div id="mainInner">
 <h1>GlassBox <span style="font-size:12px;color:var(--fg-dim);font-weight:400">提示词透明盒</span></h1>
 <div class="sub">端侧治理微型网关 · 配置后端模型 · 提示词治理 · 工具缩水 · 历史量化</div>
 <div class="sub" style="margin-top:-12px">
@@ -10,7 +15,26 @@
   <span style="color:var(--fg-dark)">（日期即版本号，与业务流程无关）</span>
 </div>
 
-<div id="tabBar"><button class="tab-btn active" data-tab="settings" onclick="switchTab('settings')">设置</button><button class="tab-btn" data-tab="cost" onclick="switchTab('cost')">成本对比<span class="cnt" id="costCnt" style="display:none">0</span></button><button class="tab-btn" data-tab="rag" onclick="switchTab('rag')">RAG 数据</button></div>
+<div id="sideBar">
+  <div id="sideHead">
+    <img id="sideLogo" src="/admin/static/logo.png" alt="GlassBox">
+    <div id="sideTitle">
+      <div class="st-name">GlassBox</div>
+      <div class="st-sub">提示词透明盒</div>
+    </div>
+    <button id="sideToggle" onclick="toggleSideBar()" title="收起/展开菜单 (Ctrl+B)">«</button>
+  </div>
+  <nav id="sideNav">
+    <button class="side-item active" data-tab="settings" onclick="switchTab('settings')" title="设置"><span class="si-icon">⚙</span><span class="si-label">设置</span></button>
+    <button class="side-item" data-tab="cost" onclick="switchTab('cost')" title="成本对比"><span class="si-icon">📊</span><span class="si-label">成本对比</span><span class="cnt" id="costCnt" style="display:none">0</span></button>
+    <button class="side-item" data-tab="rag" onclick="switchTab('rag')" title="RAG 数据"><span class="si-icon">🗂</span><span class="si-label">RAG 数据</span></button>
+  </nav>
+  <div id="sideFoot">
+    <button class="side-item" onclick="toggleTheme()" title="切换明暗主题">
+      <span class="si-icon">◐</span><span class="si-label">主题</span>
+    </button>
+  </div>
+</div>
 
 <div id="paneSettings" class="tab-pane active">
 <div id="envBar" class="warn">
@@ -162,98 +186,10 @@
 
 <div id="scoringLayaBox" style="display:none">
   <div class="hint" style="border-left:2px solid var(--warn);padding-left:12px">
-    使用 ③-b 区配置的 laya 决策模型打分。无需重复填写地址，
-    只需在下方确认启用并设置阈值。
-    <br><br>
-    <b style="color:var(--warn)">精度说明</b>：laya 是 0.6B 轻量决策模型，
-    在"任务-工具语义匹配"上精度有限（实测准确率 48-75%，倾向高召回）。
-    适合作为粗筛或大模型不可用时的兜底，不建议独自承担缩水职责。
+    laya 是 <b>0.6B 轻量决策模型</b>，只做类型化决策，不做文本生成。
+    在「任务-工具语义匹配」上精度有限（实测准确率 48-75%，倾向高召回），
+    适合作为粗筛或大模型不可用时的兜底。
   </div>
-  <div class="row" style="margin-top:10px">
-    <div>
-      <label for="s_layaStatus">laya 服务状态</label>
-      <div id="s_layaStatus" style="font-size:11px;color:var(--fg-mute);
-        padding:6px 0">未检查</div>
-    </div>
-    <div>
-      <label for="s_thr2">保留分数阈值 <span class="en">threshold</span></label>
-      <input id="s_thr2" type="number" value="30" min="0" max="100">
-      <div class="hint">
-        <b style="color:var(--ok)">实测 30 更优</b>（默认 30）<br>
-        三档映射：直接需要=90 / 可能有用=30 / 完全无关=0<br>
-        <span style="color:var(--warn)">laya 倾向高召回，设 80 会误删大量相关工具</span>
-      </div>
-    </div>
-    <div style="display:flex;align-items:flex-end">
-      <button type="button" class="env-btn" style="padding:6px 14px"
-              onclick="checkLayaScoring()">检查 laya</button>
-    </div>
-  </div>
-</div>
-
-<h2>② 工作模型 <span class="tag">实际执行任务</span></h2>
-<div class="hint">客户端的 <code>model</code> 字段会被忽略，一律用这里配置的模型。</div>
-
-<label for="w_url">接口地址 <span class="en">url</span></label>
-<input id="w_url" placeholder="http://10.168.3.123:31400/v1">
-<div class="hint">工作模型所在网关的 OpenAI 兼容端点</div>
-
-<label for="w_sk">访问密钥 <span class="en">sk</span></label>
-<input id="w_sk" placeholder="留空则不修改现有值">
-<div class="hint">工作模型的 API Key</div>
-
-<label for="w_model">模型名称 <span class="en">model</span></label>
-<input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
-<div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
-
-<h2>③ 向量模型 <span class="tag">本地 ONNX 或外部 API</span></h2>
-<div class="hint">向量模型用于历史检索的语义路。本地不可用时可以接外部服务。</div>
-
-<div class="row">
-  <div>
-    <label for="e_provider">后端类型 <span class="en">provider</span></label>
-    <select id="e_provider" onchange="toggleEmb()">
-      <option value="local">local —— 本机 ONNX（离线，需 596MB 模型）</option>
-      <option value="remote">remote —— 外部 OpenAI 兼容 API</option>
-      <option value="auto">auto —— 优先本地，失败回退外部</option>
-    </select>
-    <div class="hint">local 完全离线；remote 无需本地模型但走网络</div>
-  </div>
-  <div>
-    <label for="e_dim">向量维度 <span class="en">dim</span></label>
-    <input id="e_dim" type="number" value="1024" min="0">
-    <div class="hint">local 固定 1024；remote 留 0 自动探测</div>
-  </div>
-</div>
-
-<label for="e_dir">本地模型目录 <span class="en">modelDir</span></label>
-<input id="e_dir" placeholder="留空 = 自动检测 GLASSBOX_HOME/models/...">
-<div class="hint">仅 local / auto 使用。可填绝对路径指向已有模型</div>
-
-<div id="embRemoteBox">
-  <label for="e_url">外部接口地址 <span class="en">url</span></label>
-  <input id="e_url" placeholder="http://10.168.3.123:31400/v1">
-  <div class="hint">OpenAI 兼容的 /v1/embeddings 端点，须以 /v1 结尾</div>
-
-  <div class="row">
-    <div>
-      <label for="e_sk">访问密钥 <span class="en">sk</span></label>
-      <input id="e_sk" placeholder="留空则不修改">
-      <div class="hint">外部服务的 API Key</div>
-    </div>
-    <div>
-      <label for="e_model">模型名称 <span class="en">model</span></label>
-      <input id="e_model" placeholder="text-embedding-3-small">
-      <div class="hint">如 Ollama 可用 nomic-embed-text</div>
-    </div>
-  </div>
-</div>
-
-<div id="embStatus" style="margin-top:10px"></div>
-<button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
-        onclick="probeEmb()">探测向量后端</button>
-
-<h2>③-b laya 决策模型 <span class="tag">自托管 CPU 版</span></h2>
 <div class="hint" style="border-left:2px solid var(--warn);padding-left:12px;margin-bottom:14px">
   <b style="color:var(--warn)">laya 与 OpenAI 协议不同</b>，它只做类型化决策，不做文本生成：
   <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
@@ -266,7 +202,7 @@
   </table>
   <div style="margin-top:6px">
     端点 <code>POST /v1/systemone</code>（批量：<code>/v1/systemone/batch</code>）。
-    <b style="color:var(--warn)">不能填在「① 评分模型」位置</b>——那里要 OpenAI 兼容接口。
+    选择 <b>laya 后端</b>时在下方填写；选 <b>OpenAI 后端</b>时用上面的参数。
   </div>
 </div>
 
@@ -413,6 +349,70 @@
   · 并发退化正常：1→16 并发吞吐 7.2→25.6 请求/秒<br>
   · 偶发尖峰 500-1200ms 占 3-4%，是主机调度抖动
 </div>
+
+</div>
+
+<h2>② 工作模型 <span class="tag">实际执行任务</span></h2>
+<div class="hint">客户端的 <code>model</code> 字段会被忽略，一律用这里配置的模型。</div>
+
+<label for="w_url">接口地址 <span class="en">url</span></label>
+<input id="w_url" placeholder="http://10.168.3.123:31400/v1">
+<div class="hint">工作模型所在网关的 OpenAI 兼容端点</div>
+
+<label for="w_sk">访问密钥 <span class="en">sk</span></label>
+<input id="w_sk" placeholder="留空则不修改现有值">
+<div class="hint">工作模型的 API Key</div>
+
+<label for="w_model">模型名称 <span class="en">model</span></label>
+<input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
+<div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
+
+<h2>③ 向量模型 <span class="tag">本地 ONNX 或外部 API</span></h2>
+<div class="hint">向量模型用于历史检索的语义路。本地不可用时可以接外部服务。</div>
+
+<div class="row">
+  <div>
+    <label for="e_provider">后端类型 <span class="en">provider</span></label>
+    <select id="e_provider" onchange="toggleEmb()">
+      <option value="local">local —— 本机 ONNX（离线，需 596MB 模型）</option>
+      <option value="remote">remote —— 外部 OpenAI 兼容 API</option>
+      <option value="auto">auto —— 优先本地，失败回退外部</option>
+    </select>
+    <div class="hint">local 完全离线；remote 无需本地模型但走网络</div>
+  </div>
+  <div>
+    <label for="e_dim">向量维度 <span class="en">dim</span></label>
+    <input id="e_dim" type="number" value="1024" min="0">
+    <div class="hint">local 固定 1024；remote 留 0 自动探测</div>
+  </div>
+</div>
+
+<label for="e_dir">本地模型目录 <span class="en">modelDir</span></label>
+<input id="e_dir" placeholder="留空 = 自动检测 GLASSBOX_HOME/models/...">
+<div class="hint">仅 local / auto 使用。可填绝对路径指向已有模型</div>
+
+<div id="embRemoteBox">
+  <label for="e_url">外部接口地址 <span class="en">url</span></label>
+  <input id="e_url" placeholder="http://10.168.3.123:31400/v1">
+  <div class="hint">OpenAI 兼容的 /v1/embeddings 端点，须以 /v1 结尾</div>
+
+  <div class="row">
+    <div>
+      <label for="e_sk">访问密钥 <span class="en">sk</span></label>
+      <input id="e_sk" placeholder="留空则不修改">
+      <div class="hint">外部服务的 API Key</div>
+    </div>
+    <div>
+      <label for="e_model">模型名称 <span class="en">model</span></label>
+      <input id="e_model" placeholder="text-embedding-3-small">
+      <div class="hint">如 Ollama 可用 nomic-embed-text</div>
+    </div>
+  </div>
+</div>
+
+<div id="embStatus" style="margin-top:10px"></div>
+<button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
+        onclick="probeEmb()">探测向量后端</button>
 
 <h2>④ 系统提示词治理 <span class="badge">省 token + 保前缀缓存</span></h2>
 <div class="hint">客户端注入的 system 提示词实测可达 13 万单位，含大量品牌自述等无效内容。
@@ -750,4 +750,6 @@
 </div>
 
   <script src="/admin/static/admin.js"></script>
+</div>
+</div>
 </body></html>
