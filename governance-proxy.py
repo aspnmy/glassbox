@@ -1728,6 +1728,7 @@ class Handler(BaseHTTPRequestHandler):
 
         note = {
             'sessionId': sid,
+            'mode': 'diff',          # 必须显式标注，否则聚合时误显示为 full
             'quantified': len(recs),
             'saved': saved.get('saved', 0),
             'indexUnits': idx_units,
