@@ -318,8 +318,42 @@ def llm_summarize(prompt, model_cfg, timeout=120):
 
 
 # ── 主整理流程 ───────────────────────────────────────────
-def consolidate(conn, session_id, use_llm=True, dry=False, progress=None):
-    """整理指定会话。返回统计。"""
+def _artifact_stats(conn, session_id):
+    """读取已有整理产物的规模，用于保护判断。"""
+    try:
+        r = conn.execute(
+            'SELECT COUNT(*), COALESCE(SUM(units_after),0), '
+            'COALESCE(SUM(n_records),0) FROM rag_groups WHERE session_id=?',
+            (session_id,)).fetchone()
+        t = conn.execute(
+            'SELECT COUNT(*), COALESCE(SUM(units_after),0) '
+            'FROM rag_topics WHERE session_id=?', (session_id,)).fetchone()
+        return {
+            'groups': r[0] or 0,
+            'groupUnits': r[1] or 0,
+            'sources': r[2] or 0,
+            'biz': t[0] or 0,
+            'units': t[1] or 0,
+        }
+    except Exception:
+        return {'groups': 0, 'groupUnits': 0, 'sources': 0,
+                'biz': 0, 'units': 0}
+
+
+
+def consolidate(conn, session_id, use_llm=True, dry=False, progress=None,
+                force=False):
+    """整理指定会话。返回统计。
+
+    保护机制
+    ========
+    整理产物（rag_groups / rag_topics）是知识精华，没有 TTL，永久保留。
+    但 TTL 会清理原始记录，如果原始记录被清掉大半后再点「整理」，
+    旧方法 论会被 DELETE 后重建成残缺版本 —— 那是知识倒退。
+
+    因此：若当前原始记录数显著少于上次整理时的数量（<60%），
+    默认拒绝整理并提示，需要 force=True 才强制覆盖。
+    """
     ensure_schema(conn)
 
     # 列顺序：0=hash 1=kind 2=seq 3=units 4=summary 5=body 6=human_score
@@ -329,7 +363,27 @@ def consolidate(conn, session_id, use_llm=True, dry=False, progress=None):
     rows = [(r[0], r[1], r[2], int(r[3] or 0), r[4], r[5],
              r[6] if r[6] is None else int(r[6])) for r in rows]
     if not rows:
-        return {'error': '该会话无记录'}
+        return {
+            'error': '该会话无原始记录，无法整理。'
+                     '已有整理产物会原样保留（不会被删除）。',
+            'protected': True,
+            'keptArtifacts': _artifact_stats(conn, session_id),
+        }
+
+    # 已有方法论 vs 当前原始记录：防止降级
+    if not dry and not force:
+        st = _artifact_stats(conn, session_id)
+        if st['sources'] and len(rows) < st['sources'] * 0.6:
+            return {
+                'error': (f'原始记录显著减少（当前 {len(rows)} 条，'
+                          f'上次整理用了 {st["sources"]} 条），'
+                          f'重新整理会丢失已有方法论（{st["biz"]} 个主题 / '
+                          f'{st["units"]} 单位）。'
+                          f'如确认要覆盖，请传 force=True。'),
+                'protected': True,
+                'currentRecords': len(rows),
+                'keptArtifacts': st,
+            }
 
     orig_n = len(rows)
     orig_u = sum(r[3] for r in rows)

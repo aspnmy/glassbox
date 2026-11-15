@@ -150,7 +150,7 @@ DEFAULTS = {
         'historyModeByBiz': {},       # {"coding":"full","reverse":"diff"}
         # ── 本组件核心工具（rag_search / rag_ask / rag_get / rag_store / rag_stats）──
         'coreToolsEnabled': True,
-        'ttlSec': 86400,              # 空闲 24h 过期
+        'ttlSec': 604800,             # 空闲 7 天过期
         'maxLifetimeSec': 2592000,    # 绝对寿命 30 天
     },
 }

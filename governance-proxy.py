@@ -1747,6 +1747,7 @@ class Handler(BaseHTTPRequestHandler):
 
         mode = prm.get('mode') or 'rule'
         dry = bool(prm.get('dry'))
+        force = bool(prm.get('force'))
         sid = prm.get('session') or None
 
         try:
@@ -1779,9 +1780,15 @@ class Handler(BaseHTTPRequestHandler):
                     st = RC.consolidate(
                         conn, s,
                         use_llm=(mode == 'llm'),
-                        dry=dry)
+                        dry=dry,
+                        force=force)
                     if 'error' in st:
-                        results.append({'session': s, 'error': st['error']})
+                        results.append({
+                            'session': s, 'error': st['error'],
+                            'protected': st.get('protected', False),
+                            'keptArtifacts': st.get('keptArtifacts'),
+                            'currentRecords': st.get('currentRecords'),
+                        })
                         continue
                     results.append({
                         'session': s,
@@ -3844,14 +3851,40 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">历史总单位低于此不做量化（索引可能更大）</div>
   </div>
   <div>
-    <label for="g_dttl">数据空闲过期 <span class="en">ttlSec</span></label>
-    <input id="g_dttl" type="number" value="86400" min="600">
-    <div class="hint">单位秒；每次访问重置，默认 24 小时</div>
+    <label for="g_dttl">原始记录空闲过期 <span class="en">ttlSec</span></label>
+    <input id="g_dttl" type="number" value="604800" min="600">
+    <div class="hint">
+      单位秒；每次被访问就重置计时<br>
+      <b style="color:#3fb950">默认 604800 = 7 天</b>
+    </div>
   </div>
   <div>
-    <label for="g_dmax">绝对最大寿命 <span class="en">maxLifetimeSec</span></label>
+    <label for="g_dmax">原始记录绝对上限 <span class="en">maxLifetimeSec</span></label>
     <input id="g_dmax" type="number" value="2592000" min="3600">
-    <div class="hint">单位秒；从创建起算不可延长，默认 30 天</div>
+    <div class="hint">
+      单位秒；从创建起算，不可延长<br>
+      <b style="color:#3fb950">默认 2592000 = 30 天</b>
+    </div>
+  </div>
+</div>
+
+<div class="hint" style="border-left:2px solid #1f6feb;padding-left:12px;margin-top:10px">
+  <b style="color:#58a6ff">TTL 只作用于原始记录，不影响整理产物</b>
+  <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
+    <tr>
+      <td style="color:#8b949e;width:110px;padding:3px 0">原始记录</td>
+      <td style="color:#8b949e">records_v2 / vectors_v2 —— 受 TTL 约束，
+        空闲超时或达绝对上限后清理</td>
+    </tr>
+    <tr>
+      <td style="color:#3fb950;padding:3px 0">整理产物</td>
+      <td style="color:#8b949e">rag_groups / rag_topics ——
+        <b style="color:#3fb950">永久保留</b>，没有 TTL 字段</td>
+    </tr>
+  </table>
+  <div style="margin-top:6px">
+    所以「整理」是知识固化动作：把会过期的原始记录提炼成不过期的方法论。
+    原始记录到期被清后，整理产物仍在，只是无法再凭 hash 回取原文。
   </div>
 </div>
 
@@ -5435,7 +5468,7 @@ async function load(){
   $('g_ttl').value=g.cacheTtlSec||3600;
   $('g_henable').value=(g.historyEnabled!==false)?'1':'0';
   $('g_hmin').value=g.historyMinUnits||8000;
-  $('g_dttl').value=g.ttlSec||86400;
+  $('g_dttl').value=g.ttlSec||604800;
   $('g_dmax').value=g.maxLifetimeSec||2592000;
 
   toggleSys(); toggleHmode();
