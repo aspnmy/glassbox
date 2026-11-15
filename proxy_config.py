@@ -51,6 +51,14 @@ DEFAULTS = {
         'concurrency': 6,
         'timeoutMs': 30000,
         'threshold': 80,
+        # 各后端的预设阈值（切换后端时面板自动填入）
+        #   openai 80：实测 27b 模型打分准确，80 分能有效筛选
+        #   laya   30：实测 laya 倾向高召回，80 分会误删大量相关工具，
+        #              30 分（保留"可能有用"档）实测更优
+        'thresholdByBackend': {
+            'openai': 80,
+            'laya': 30,
+        },
         'enabled': True,
     },
     'working': {

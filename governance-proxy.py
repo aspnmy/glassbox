@@ -1110,7 +1110,12 @@ class Handler(BaseHTTPRequestHandler):
                 log(f'工具数 {len(named)} ≤ {min_score_count}，跳过评分直接保留')
             else:
                 scores = score_tools(cfg, task, named)
-            thr = cfg['scoring'].get('threshold', 80)
+            # 阈值按后端取：优先用 thresholdByBackend[backend]，
+            # 没有则回退到通用 threshold（保持向后兼容）
+            _sc = cfg['scoring']
+            _be = str(_sc.get('backend') or 'openai').lower()
+            _tbb = _sc.get('thresholdByBackend') or {}
+            thr = int(_tbb.get(_be, _sc.get('threshold', 80)))
 
             # 重建 kept（按 named 顺序，保证与评分对齐）
             name2tool = {}
@@ -3346,7 +3351,10 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <div>
     <label for="s_thr">保留分数阈值 <span class="en">threshold</span></label>
     <input id="s_thr" type="number" value="80" min="0" max="100">
-    <div class="hint">≥此分的工具保留，低于则剔除</div>
+    <div class="hint">
+      <b style="color:#3fb950">实测 80 较优</b>（默认 80）<br>
+      ≥此分的工具保留，低于则剔除
+    </div>
   </div>
 </div>
 </div>
@@ -3368,8 +3376,12 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     </div>
     <div>
       <label for="s_thr2">保留分数阈值 <span class="en">threshold</span></label>
-      <input id="s_thr2" type="number" value="80" min="0" max="100">
-      <div class="hint">laya 三档映射：直接需要=95 / 可能有用=60 / 完全无关=10</div>
+      <input id="s_thr2" type="number" value="30" min="0" max="100">
+      <div class="hint">
+        <b style="color:#3fb950">实测 30 更优</b>（默认 30）<br>
+        三档映射：直接需要=90 / 可能有用=30 / 完全无关=0<br>
+        <span style="color:#f0883e">laya 倾向高召回，设 80 会误删大量相关工具</span>
+      </div>
     </div>
     <div style="display:flex;align-items:flex-end">
       <button type="button" class="env-btn" style="padding:6px 14px"
@@ -4870,12 +4882,8 @@ function toggleScoringBackend(){
   if(oBox) oBox.style.display = (be === 'openai') ? 'block' : 'none';
   if(lBox) lBox.style.display = (be === 'laya') ? 'block' : 'none';
 
-  // 阈值输入框同步
-  if(be === 'laya' && $('s_thr') && $('s_thr2')){
-    $('s_thr2').value = $('s_thr').value;
-  } else if(be === 'openai' && $('s_thr') && $('s_thr2')){
-    $('s_thr').value = $('s_thr2').value;
-  }
+  // 两个后端的阈值各自独立，切换时不做覆盖：
+  //   面板填的 laya=30 会一直保持，切回 openai 仍用它自己的 80
 
   if(tip){
     if(be === 'openai'){
@@ -5174,7 +5182,17 @@ async function load(){
   // 评分后端
   const sc0 = c.scoring || {};
   if($('s_backend')) $('s_backend').value = sc0.backend || 'openai';
-  if($('s_thr2') && sc0.threshold != null) $('s_thr2').value = sc0.threshold;
+  // 阈值按后端分别填入
+  var tbb = sc0.thresholdByBackend || {};
+  var be0 = sc0.backend || 'openai';
+  if($('s_thr')){
+    $('s_thr').value = (tbb.openai != null)
+      ? tbb.openai : (be0 === 'openai' && sc0.threshold != null ? sc0.threshold : 80);
+  }
+  if($('s_thr2')){
+    $('s_thr2').value = (tbb.laya != null)
+      ? tbb.laya : (be0 === 'laya' && sc0.threshold != null ? sc0.threshold : 30);
+  }
   toggleScoringBackend();
 
   const ly = (c.governance || {}).laya || {};
@@ -5240,11 +5258,29 @@ async function save(){
   const body={
     proxy:{host:$('p_host').value,port:+$('p_port').value,
       sk:$('p_sk').value,requireSk:$('p_requiresk').value==='1'},
-    scoring:{backend:$('s_backend').value,
-      threshold:+((($('s_backend').value||'')==='laya'
-        ? ($('s_thr2')||{}).value : ($('s_thr')||{}).value)||80),
-      url:$('s_url').value,sk:$('s_sk').value,model:$('s_model').value,
-      maxPerChunk:+$('s_chunk').value,concurrency:+$('s_conc').value},
+    scoring:(function(){
+      // 两个后端的阈值分别保存，切换后端时保留各自的值
+      // 当前后端用面板填的值（面板填 30 就按 30 跑）
+      var be = ($('s_backend')||{}).value || 'openai';
+      var vO = ($('s_thr')||{}).value;
+      var vL = ($('s_thr2')||{}).value;
+      var num = function(v, d){
+        var n = parseInt(v, 10);
+        return isNaN(n) ? d : n;
+      };
+      var tO = num(vO, 80);
+      var tL = num(vL, 30);
+      return {
+        backend: be,
+        threshold: (be === 'laya') ? tL : tO,
+        thresholdByBackend: {openai: tO, laya: tL},
+        url: ($('s_url')||{}).value || '',
+        sk: ($('s_sk')||{}).value || '',
+        model: ($('s_model')||{}).value || '',
+        maxPerChunk: num(($('s_chunk')||{}).value, 25),
+        concurrency: num(($('s_conc')||{}).value, 6)
+      };
+    })(),
     working:{url:$('w_url').value,sk:$('w_sk').value,model:$('w_model').value},
     embedding:{provider:$('e_provider').value,dim:+$('e_dim').value,
       modelDir:$('e_dir').value,url:$('e_url').value,
