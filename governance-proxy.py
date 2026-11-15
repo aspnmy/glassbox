@@ -985,6 +985,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
             return
+        if p == '/admin/laya/deploy':
+            self.handle_laya_deploy(raw)
+            return
         if p == '/admin/rag/autoscore':
             self.handle_rag_autoscore(raw)
             return
@@ -1310,6 +1313,33 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── laya 部署参数保存 ──
+    def handle_laya_deploy(self, raw):
+        """POST /admin/laya/deploy —— 保存 laya 部署参数。"""
+        try:
+            prm = json.loads(raw.decode('utf-8')) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prm = {}
+        try:
+            cfg = CFG.load()
+            gov = cfg.setdefault('governance', {})
+            lay = gov.setdefault('laya', {})
+            dp = lay.setdefault('deploy', {})
+            for k in ('repo', 'dir', 'image', 'memory', 'mount', 'models'):
+                if k in prm:
+                    dp[k] = str(prm.get(k) or '')
+            for k in ('port', 'maxLoaded', 'threads'):
+                if k in prm:
+                    try:
+                        dp[k] = int(prm.get(k) or 0)
+                    except (ValueError, TypeError):
+                        pass
+            CFG.save(cfg)
+            self.send_json(200, {'ok': True, 'deploy': dp})
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
 
     # ── laya 节点探测 ──
     def handle_laya_probe(self):
@@ -3349,25 +3379,32 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
         onclick="probeEmb()">探测向量后端</button>
 
 <h2>③-b laya 决策模型 <span class="tag">自托管 CPU 版</span></h2>
-<div class="hint">
-  laya 是类型化决策模型（不是文本生成）：二分类 noul / 多选 choice / 等级 score。
-  适合做门禁判断、业务分类、复杂度评估。协议与 OpenAI 不同，走 <code>POST /v1/systemone</code>。
-  <br><br>
-  <b style="color:#8b949e">当前部署</b>：单节点
-  <code>10.168.3.123:58181</code>（镜像内嵌模型，CPU 模式，延迟 ~140ms）。
-  备用节点已下线，无需配置。
+<div class="hint" style="border-left:2px solid #f0883e;padding-left:12px;margin-bottom:14px">
+  <b style="color:#f0883e">laya 与 OpenAI 协议不同</b>，它只做类型化决策，不做文本生成：
+  <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
+    <tr><td style="color:#58a6ff;width:80px;padding:2px 0">noul</td>
+        <td style="color:#8b949e">二分类概率（0-1）—— 门禁判断、是否命中</td></tr>
+    <tr><td style="color:#58a6ff;padding:2px 0">choice</td>
+        <td style="color:#8b949e">多选分类 —— 业务域识别、标签归类</td></tr>
+    <tr><td style="color:#58a6ff;padding:2px 0">score</td>
+        <td style="color:#8b949e">等级打分 —— 复杂度评估、优先级排序</td></tr>
+  </table>
+  <div style="margin-top:6px">
+    端点 <code>POST /v1/systemone</code>（批量：<code>/v1/systemone/batch</code>）。
+    <b style="color:#f0883e">不能填在「① 评分模型」位置</b>——那里要 OpenAI 兼容接口。
+  </div>
 </div>
 
 <div class="row">
   <div>
-    <label for="ly_url">主节点地址 <span class="en">url</span></label>
+    <label for="ly_url">服务地址 <span class="en">url</span></label>
     <input id="ly_url" placeholder="http://10.168.3.123:58181">
-    <div class="hint">默认端口 8000，容器内 laya-serve 监听此处</div>
+    <div class="hint">laya-serve 的地址，不含 /v1 后缀</div>
   </div>
   <div>
-    <label for="ly_fallback">备用节点 <span class="en">fallbackUrl</span></label>
-    <input id="ly_fallback" placeholder="（单节点部署留空即可）">
-    <div class="hint">主节点失败时的备用地址。单节点部署可留空</div>
+    <label for="ly_fallback">备用地址 <span class="en">fallbackUrl</span></label>
+    <input id="ly_fallback" placeholder="（单节点留空）">
+    <div class="hint">主节点失败自动切换</div>
   </div>
 </div>
 
@@ -3375,97 +3412,131 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
   <div>
     <label for="ly_sk">访问密钥 <span class="en">sk</span></label>
     <input id="ly_sk" placeholder="sk-test">
-    <div class="hint">laya-serve 的 Bearer 校验，自托管通常不校验</div>
+    <div class="hint">Bearer 密钥，自托管通常不校验</div>
   </div>
   <div>
     <label for="ly_timeout">超时秒数 <span class="en">timeoutSec</span></label>
     <input id="ly_timeout" type="number" value="30" min="1">
-    <div class="hint">实测单次 138-721ms，30 秒足够</div>
+    <div class="hint">实测 138-721ms，30 秒足够</div>
+  </div>
+  <div>
+    <label for="ly_enabled">启用 <span class="en">enabled</span></label>
+    <select id="ly_enabled">
+      <option value="1">开启</option>
+      <option value="0">关闭</option>
+    </select>
+    <div class="hint">关闭后不使用 laya 决策</div>
   </div>
 </div>
 
-<div id="lyStatus" style="margin-top:10px"></div>
-<div style="display:flex;gap:8px;margin-top:10px">
+<div id="lyStatus" style="margin-top:12px"></div>
+<button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
+        onclick="probeLaya()">探测服务状态</button>
+
+<h3 style="font-size:13px;color:#58a6ff;margin:22px 0 8px;
+    border-top:1px solid #21262d;padding-top:14px">
+  自托管部署配置 <span style="font-size:11px;color:#6e7681;font-weight:400">
+  ← 参数可改，命令自动生成</span></h3>
+
+<div class="hint">
+  公开仓库：<a href="https://github.com/aspnmy/laya-cpu-docker"
+     target="_blank" style="color:#58a6ff;text-decoration:none">
+     github.com/aspnmy/laya-cpu-docker ↗</a>
+  <br>CPU 版 laya-serve，模型权重已烘焙进镜像，开箱即用。
+</div>
+
+<div class="row" style="margin-top:12px">
+  <div style="flex:2">
+    <label for="dp_repo">仓库地址 <span class="en">repo</span></label>
+    <input id="dp_repo" value="https://github.com/aspnmy/laya-cpu-docker.git">
+    <div class="hint">git clone 的目标地址</div>
+  </div>
+  <div style="flex:1">
+    <label for="dp_dir">克隆目录 <span class="en">dir</span></label>
+    <input id="dp_dir" value="laya-cpu-docker">
+    <div class="hint">本地目录名</div>
+  </div>
+</div>
+
+<div class="row">
+  <div style="flex:2">
+    <label for="dp_image">镜像地址 <span class="en">image</span></label>
+    <input id="dp_image" value="ghcr.io/aspnmy/laya-cpu:0.4.31-165">
+    <div class="hint">权重已烘焙，约 2.3GB</div>
+  </div>
+  <div style="flex:1">
+    <label for="dp_port">暴露端口 <span class="en">port</span></label>
+    <input id="dp_port" type="number" value="58181" min="1" max="65535">
+    <div class="hint">宿主机映射端口</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="dp_maxloaded">最大常驻模型 <span class="en">LAYA_MAX_LOADED</span></label>
+    <input id="dp_maxloaded" type="number" value="3" min="1" max="8">
+    <div class="hint">3=全部常驻(快但吃内存)；1=按需加载(省内存但切换慢)</div>
+  </div>
+  <div>
+    <label for="dp_threads">CPU 线程数 <span class="en">LAYA_THREADS</span></label>
+    <input id="dp_threads" type="number" value="8" min="1" max="64">
+    <div class="hint">建议设为物理核数</div>
+  </div>
+  <div>
+    <label for="dp_mem">内存上限 <span class="en">memory limit</span></label>
+    <input id="dp_mem" value="8g" placeholder="8g">
+    <div class="hint">峰值 4-5GB，建议限 8GB 防 OOM</div>
+  </div>
+</div>
+
+<div class="row">
+  <div style="flex:2">
+    <label for="dp_mount">模型挂载路径 <span class="en">model mount</span></label>
+    <input id="dp_mount" placeholder="（留空 = 用镜像内嵌模型）">
+    <div class="hint">如需外部模型：填宿主机路径，如 /data/models/laya</div>
+  </div>
+  <div style="flex:1">
+    <label for="dp_models">加载模型 <span class="en">LAYA_MODELS</span></label>
+    <input id="dp_models" value="english,multilingual,typed-decisions">
+    <div class="hint">逗号分隔</div>
+  </div>
+</div>
+
+<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
   <button type="button" class="env-btn" style="padding:6px 14px"
-          onclick="probeLaya()">探测 laya 节点</button>
+          onclick="genLayaCmd()">生成部署命令</button>
   <button type="button" class="env-btn" style="padding:6px 14px;background:#21262d"
-          onclick="toggleLayaDeploy()">部署说明</button>
+          onclick="copyLayaCmd()">复制命令</button>
+  <button type="button" class="env-btn" style="padding:6px 14px;background:#21262d"
+          onclick="saveLayaDeploy()">保存部署参数</button>
 </div>
 
-<div id="layaDeploy" style="display:none;margin-top:12px">
-  <div class="hint" style="border-left:2px solid #30363d;padding-left:12px">
-    <b style="color:#8b949e">自托管部署（Docker）</b><br><br>
-    <b>① 拉取并启动</b>
-    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">git clone https://github.com/aspnmy/laya-cpu-docker.git
-cd laya-cpu-docker
-docker compose up -d</pre>
-
-    <b>② 镜像与资源</b><br>
-    · 镜像：<code>ghcr.io/aspnmy/laya-cpu:0.4.31-165</code>（权重已烘焙，约 2.3GB）<br>
-    · 端口：8000<br>
-    · 内存：峰值 4-5GB，建议限 8GB<br>
-    · 启动：约 240 秒预加载三个 checkpoint<br><br>
-
-    <b>③ 环境变量（compose 里已配好）</b>
-    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">LAYA_DEVICE=cpu
-LAYA_MODELS=english,multilingual,typed-decisions
-LAYA_PRELOAD=1
-LAYA_AUTO_TASK=1
-LAYA_MAX_LOADED=3
-LAYA_THREADS=8
-LAYAHOST=0.0.0.0
-LAYA_PORT=8000
-HF_HUB_OFFLINE=1</pre>
-
-    <b>④ 验证</b>
-    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">curl http://127.0.0.1:8000/health</pre>
-
-    <b>⑤ 命令行测试（本项目自带客户端）</b>
-    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">python laya_client.py --url http://127.0.0.1:8000 --health
-python laya_client.py --noul "帮我改一下 py 项目"
-python laya_client.py --choice "查数据库表结构" --labels "编程,数据库,文档"
-python laya_client.py --score "逆向 APK" --levels "简单,中等,复杂"</pre>
-
-    <b style="color:#8b949e">⑥ 两种打包方式（实测性能无差异）</b>
-    <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
-      <tr style="color:#6e7681">
-        <td style="padding:3px 6px;border-bottom:1px solid #21262d">维度</td>
-        <td style="padding:3px 6px;border-bottom:1px solid #21262d">镜像内嵌</td>
-        <td style="padding:3px 6px;border-bottom:1px solid #21262d">只读挂载</td>
-      </tr>
-      <tr><td style="padding:3px 6px">模型存储</td>
-          <td style="padding:3px 6px">每副本一份 2.3GB</td>
-          <td style="padding:3px 6px">全机一份</td></tr>
-      <tr><td style="padding:3px 6px">换模型</td>
-          <td style="padding:3px 6px">重建镜像</td>
-          <td style="padding:3px 6px">换宿主机文件</td></tr>
-      <tr><td style="padding:3px 6px">迁移部署</td>
-          <td style="padding:3px 6px;color:#3fb950">镜像自包含</td>
-          <td style="padding:3px 6px;color:#f0883e">需同步模型目录</td></tr>
-      <tr><td style="padding:3px 6px">多容器共享</td>
-          <td style="padding:3px 6px;color:#f0883e">各自占空间</td>
-          <td style="padding:3px 6px;color:#3fb950">共享页缓存</td></tr>
-      <tr><td style="padding:3px 6px">依赖宿主机</td>
-          <td style="padding:3px 6px;color:#3fb950">否</td>
-          <td style="padding:3px 6px;color:#f0883e">是</td></tr>
-    </table>
-    <div style="margin-top:6px;color:#6e7681">
-      实测两者 CPU 推理性能无差异（中位 139ms vs 139ms），
-      overlayfs 与 bind mount 的读差异只在冷启动。
-      <b style="color:#58a6ff">选型看工程属性，不是性能。</b>
-    </div>
-    <br>
-
-    <b style="color:#8b949e">⑦ 当前选择</b><br>
-    使用 <b>镜像内嵌 + 单节点</b>（<code>10.168.3.123:58181</code>）：<br>
-    · 镜像自包含，迁移不依赖宿主机模型目录<br>
-    · 单节点足够：实测两节点同机同 CPU，无法互补<br>
-    · 并发退化曲线正常：1→16 并发吞吐 7.2→25.6 请求/秒<br>
-    · 最优调用方式是<b>一次请求提交多个 question</b>（28ms/问，比单发 186ms/问 快 6.6 倍）<br><br>
-
-    <b style="color:#f0883e">注意</b>：laya 协议非 OpenAI 兼容，
-    不能用「① 评分模型」的位置填。它只做类型化决策，不做文本生成。
+<div id="layaCmd" style="display:none;margin-top:12px">
+  <div class="hint" style="margin-bottom:6px">
+    <b style="color:#3fb950">部署命令</b>（复制到终端执行）：
   </div>
+  <pre id="layaCmdText" style="background:#010409;border:1px solid #21262d;
+    padding:12px;border-radius:4px;overflow-x:auto;font-size:11px;
+    color:#79c0ff;white-space:pre;margin:0"></pre>
+</div>
+
+<div class="hint" style="margin-top:14px;border-left:2px solid #30363d;padding-left:12px">
+  <b style="color:#8b949e">部署步骤</b><br>
+  1. 点「生成部署命令」→「复制命令」<br>
+  2. 在目标机器执行（需 Docker + docker compose）<br>
+  3. 启动约 240 秒预加载模型<br>
+  4. 回到上方「服务地址」填入 <code>http://目标IP:端口</code><br>
+  5. 点「探测服务状态」确认<br>
+  <br>
+  <b style="color:#8b949e">两种模型来源</b><br>
+  · <b>镜像内嵌</b>（默认）：模型烘焙进镜像层，2.3GB/副本，自包含好迁移<br>
+  · <b>只读挂载</b>：填「模型挂载路径」，全机共享一份，换模型只改宿主机文件<br>
+  <span style="color:#6e7681">实测两种方式 CPU 推理性能无差异（139ms），选型看工程属性。</span><br>
+  <br>
+  <b style="color:#8b949e">性能要点</b><br>
+  · 一次请求提交多个 question 最快（28ms/问 vs 单发 186ms/问）<br>
+  · 并发退化正常：1→16 并发吞吐 7.2→25.6 请求/秒<br>
+  · 偶发尖峰 500-1200ms 占 3-4%，是主机调度抖动
 </div>
 
 <h2>④ 系统提示词治理 <span class="badge">省 token + 保前缀缓存</span></h2>
@@ -4735,6 +4806,125 @@ function toggleLayaDeploy(){
   el.style.display = (el.style.display === 'none') ? 'block' : 'none';
 }
 
+// ══ laya 部署命令生成 ══
+function genLayaCmd(){
+  var repo = ($('dp_repo').value || '').trim();
+  var dir = ($('dp_dir').value || 'laya-cpu-docker').trim();
+  var image = ($('dp_image').value || '').trim();
+  var port = ($('dp_port').value || '58181').trim();
+  var maxLoaded = ($('dp_maxloaded').value || '3').trim();
+  var threads = ($('dp_threads').value || '8').trim();
+  var mem = ($('dp_mem').value || '8g').trim();
+  var mount = ($('dp_mount').value || '').trim();
+  var models = ($('dp_models').value || 'english,multilingual,typed-decisions').trim();
+
+  var L = [];
+  L.push('# ═══ laya-cpu 自托管部署 ═══');
+  L.push('');
+  L.push('# 1. 克隆仓库');
+  L.push('git clone ' + repo);
+  L.push('cd ' + dir);
+  L.push('');
+  L.push('# 2. 写入环境配置（.env）');
+  L.push('cat > .env <<EOF');
+  L.push('LAYA_DEVICE=cpu');
+  L.push('LAYA_MODELS=' + models);
+  L.push('LAYA_PRELOAD=1');
+  L.push('LAYA_AUTO_TASK=1');
+  L.push('LAYA_MAX_LOADED=' + maxLoaded);
+  L.push('LAYA_THREADS=' + threads);
+  L.push('LAYAHOST=0.0.0.0');
+  L.push('LAYA_PORT=8000');
+  L.push('HF_HUB_OFFLINE=1');
+  L.push('EOF');
+  L.push('');
+  L.push('# 3. 启动（端口 ' + port + '，内存上限 ' + mem + '）');
+  var BS = String.fromCharCode(92);   // 反斜杠，避免多层转义
+  if(mount){
+    L.push('docker run -d --name laya-cpu ' + BS);
+    L.push('  --restart unless-stopped ' + BS);
+    L.push('  --memory ' + mem + ' ' + BS);
+    L.push('  -p ' + port + ':8000 ' + BS);
+    L.push('  -v ' + mount + ':/models:ro ' + BS);
+    L.push('  --env-file .env ' + BS);
+    L.push('  ' + image);
+  } else {
+    L.push('docker compose up -d');
+    L.push('');
+    L.push('# 若 compose 未配置端口/内存，改用：');
+    L.push('# docker run -d --name laya-cpu --restart unless-stopped ' + BS);
+    L.push('#   --memory ' + mem + ' -p ' + port + ':8000 ' + BS);
+    L.push('#   --env-file .env ' + image);
+  }
+  L.push('');
+  L.push('# 4. 等待加载（约 240 秒），然后验证');
+  L.push('curl http://127.0.0.1:' + port + '/health');
+  L.push('');
+  L.push('# 5. 测试决策能力');
+  var SQ = String.fromCharCode(39);   // 单引号
+  L.push('curl -X POST http://127.0.0.1:' + port + '/v1/systemone ' + BS);
+  L.push('  -H "Content-Type: application/json" ' + BS);
+  L.push('  -H "Authorization: Bearer sk-test" ' + BS);
+  L.push('  -d ' + SQ + '{"state":"default","questions":');
+  L.push('       {"q1":{"type":"noul","instructions":"test"}}}' + SQ);
+  L.push('');
+  L.push('# 6. 在面板「服务地址」填：http://<本机IP>:' + port);
+  L.push('#    然后点「探测服务状态」');
+
+  $('layaCmdText').textContent = L.join(String.fromCharCode(10));
+  $('layaCmd').style.display = 'block';
+}
+
+function copyLayaCmd(){
+  var el = $('layaCmdText');
+  if(!el || !el.textContent) { genLayaCmd(); el = $('layaCmdText'); }
+  var txt = el.textContent || '';
+  if(!txt) return;
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(function(){
+      var btn = event && event.target;
+      if(btn){ var o = btn.textContent; btn.textContent = '已复制';
+        setTimeout(function(){ btn.textContent = o; }, 1500); }
+    }).catch(function(){
+      var ta = document.createElement('textarea');
+      ta.value = txt; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+    });
+  } else {
+    var ta = document.createElement('textarea');
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); document.body.removeChild(ta);
+  }
+}
+
+async function saveLayaDeploy(){
+  var cfg = {
+    repo: $('dp_repo').value,
+    dir: $('dp_dir').value,
+    image: $('dp_image').value,
+    port: $('dp_port').value,
+    maxLoaded: $('dp_maxloaded').value,
+    threads: $('dp_threads').value,
+    memory: $('dp_mem').value,
+    mount: $('dp_mount').value,
+    models: $('dp_models').value
+  };
+  try{
+    var r = await fetch('/admin/laya/deploy', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(cfg)
+    });
+    var d = await r.json();
+    if(d.ok){
+      var st = $('lyStatus');
+      st.innerHTML = '<div class="hint" style="color:#3fb950">'
+        + '\u2713 部署参数已保存</div>';
+    } else {
+      alert('保存失败: ' + ((d.error && d.error.message) || ''));
+    }
+  }catch(e){ alert('保存失败: ' + e.message); }
+}
+
 async function probeLaya(){
   var box = $('lyStatus');
   box.innerHTML = '<div class="hint">探测中…</div>';
@@ -4877,6 +5067,18 @@ async function load(){
   if($('ly_fallback')) $('ly_fallback').value = ly.fallbackUrl || '';
   if($('ly_sk')) $('ly_sk').value = ly.sk || '';
   if($('ly_timeout')) $('ly_timeout').value = ly.timeoutSec || 30;
+  if($('ly_enabled')) $('ly_enabled').value = (ly.enabled === false) ? '0' : '1';
+  // 部署参数
+  const dp = ly.deploy || {};
+  if($('dp_repo')) $('dp_repo').value = dp.repo || 'https://github.com/aspnmy/laya-cpu-docker.git';
+  if($('dp_dir')) $('dp_dir').value = dp.dir || 'laya-cpu-docker';
+  if($('dp_image')) $('dp_image').value = dp.image || 'ghcr.io/aspnmy/laya-cpu:0.4.31-165';
+  if($('dp_port')) $('dp_port').value = dp.port || 58181;
+  if($('dp_maxloaded')) $('dp_maxloaded').value = dp.maxLoaded || 3;
+  if($('dp_threads')) $('dp_threads').value = dp.threads || 8;
+  if($('dp_mem')) $('dp_mem').value = dp.memory || '8g';
+  if($('dp_mount')) $('dp_mount').value = dp.mount || '';
+  if($('dp_models')) $('dp_models').value = dp.models || 'english,multilingual,typed-decisions';
 
   const em = c.embedding || {};
   $('e_provider').value = em.provider || 'local';
@@ -4939,11 +5141,20 @@ async function save(){
       historyTokenThreshold:+$('g_hthr').value,
       recentKeep:+$('g_hkeep').value,
       historyModeByBiz:biz,
-      laya:{enabled:true,
+      laya:{enabled:(($('ly_enabled')||{}).value||'1')==='1',
             url:($('ly_url')||{}).value || '',
             fallbackUrl:($('ly_fallback')||{}).value || '',
             sk:($('ly_sk')||{}).value || '',
-            timeoutSec:+((($('ly_timeout')||{}).value)||30)},
+            timeoutSec:+((($('ly_timeout')||{}).value)||30),
+            deploy:{repo:(($('dp_repo')||{}).value)||'',
+                    dir:(($('dp_dir')||{}).value)||'',
+                    image:(($('dp_image')||{}).value)||'',
+                    port:+((($('dp_port')||{}).value)||58181),
+                    maxLoaded:+((($('dp_maxloaded')||{}).value)||3),
+                    threads:+((($('dp_threads')||{}).value)||8),
+                    memory:(($('dp_mem')||{}).value)||'8g',
+                    mount:(($('dp_mount')||{}).value)||'',
+                    models:(($('dp_models')||{}).value)||''}},
       preset:$('g_preset').value,
       toolsMode:$('g_tools').value,
       promptMode:$('g_prompt').value,
