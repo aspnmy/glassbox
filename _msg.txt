@@ -1,0 +1,63 @@
+feat: 会话隔离 —— 显式 SID + 服务端按 SID 补历史
+
+【原问题】
+session_id 只能从 messages 推断（session_fingerprint）：
+  system 骨架 + 首条 user 骨架
+
+三个失效场景：
+  1. 两会话首条提问相同 → 指纹相同 → 数据串了
+  2. 清空会话重新开始 → 指纹变 → 旧历史查不到
+  3. Chat UI 多会话靠首条用户区分，很脆弱
+
+而且 full 模式假定客户端会带全量历史，导致会话隔离
+只是数据不串，不是历史能找回。
+
+【方案一：三级优先级 resolve_session_id】
+
+  ① 显式 ID（最可靠）
+     请求头 X-GlassBox-Session / X-Session-Id
+     body.session / session_id / conversation_id
+     结果格式 sid-客户端值
+
+  ② 客户端标识 + 首条 user
+     请求头 X-GlassBox-Client
+     结果格式 sid-client-fingerprint
+
+  ③ 指纹推断（兜底，保持向后兼容）
+     结果格式 fp-hash
+
+sanitize_sid() 做白名单清洗：只留数字字母连字符下划线冒号，
+限长 64，防止客户端传奇怪字符污染数据库。
+
+【方案二：服务端按 SID 补历史】
+
+_load_history_from_store() 在开启 historyInjectFromStore 后：
+  1. 按 sid 从 rag.db 取最近 N 条（默认 20）
+  2. 与客户端已带消息做 sha256 去重
+  3. 服务端独有的历史插到 messages 前（system 之后）
+  4. 客户端带的历史优先，它是最新的
+
+单条截断 4000 字符，补完仍走历史量化，不绕过治理。
+配置项：historyInjectFromStore 默认 True，historyInjectMax 默认 20。
+
+【Chat UI】
+
+发送时带两个头：
+  X-GlassBox-Session: 会话ID
+  X-GlassBox-Client: glassbox-chat-ui
+
+会话 ID 格式改为 chat-时间戳36-随机4，保证唯一可读。
+
+【实测】
+
+轮1：iso-a1 存 ALPHA-7788，iso-b1 存 BETA-9900（各只发单条）
+轮2：各只发追问，不带历史
+  alpha 回答 ALPHA-7788  正确
+  beta  回答 BETA-9900   正确
+日志：从库补历史 1 条（sid=sid-iso-a1）
+
+交叉验证：alpha 问另一个会话用了什么代号
+  回答「不知道。我只能检索当前会话的历史，无法访问其他会话的内容」
+  未串数据，验证通过
+
+4 个端点全部 200。

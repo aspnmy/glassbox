@@ -133,6 +133,13 @@ DEFAULTS = {
         #   native 全部本机跑（硬件不支持虚拟化时）
         #   vm     执行类任务交给虚拟机，推理与服务仍本机
         'runtimeMode': 'auto',
+        # ── 会话隔离 ──
+        # 开启后，服务端按 SID 从 rag.db 找回历史补进请求。
+        # 意义：只要 SID 相同，换设备/清缓存也能续上对话，
+        #       而不只是"数据不串"。
+        # 注意：客户端已带的历史优先，服务端只补它没有的。
+        'historyInjectFromStore': True,
+        'historyInjectMax': 20,
         # ── laya 决策模型（自托管 CPU，协议非 OpenAI）──
         'laya': {
             # 单节点部署：镜像内嵌模型，CPU 模式

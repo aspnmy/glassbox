@@ -260,6 +260,60 @@ def _stable(text):
     return _SESSION_STABLE_PAT.sub('<x>', str(text or ''))
 
 
+# 显式会话 ID 的合法字符（防注入、防超长）
+_SID_RE = re.compile(r'[^0-9A-Za-z_:-]')
+
+
+def sanitize_sid(raw, maxlen=64):
+    """清洗客户端传来的会话 ID。"""
+    if not raw:
+        return ''
+    t = str(raw).strip()
+    if not t:
+        return ''
+    t = _SID_RE.sub('', t)
+    return t[:maxlen]
+
+
+def resolve_session_id(messages, headers=None, body=None):
+    """解析会话 ID，三级优先级。
+
+    ① 显式 ID（请求头 / body 字段）—— 最可靠，客户端可控
+    ② 客户端标识 + 首条 user —— 客户端能带 client 但不会生成 ID 时
+    ③ system + 首条 user 指纹 —— 兜底
+
+    返回 (sid, source)
+    """
+    headers = headers or {}
+    body = body or {}
+
+    def _hdr(name):
+        try:
+            return headers.get(name) or ''
+        except Exception:
+            return ''
+
+    # ① 显式
+    for cand in (_hdr('x-glassbox-session'),
+                 _hdr('x-session-id'),
+                 body.get('session'),
+                 body.get('session_id'),
+                 body.get('conversation_id')):
+        sid = sanitize_sid(cand)
+        if sid:
+            return 'sid-' + sid, 'explicit'
+
+    # ② 客户端标识 + 首条 user
+    client = sanitize_sid(_hdr('x-glassbox-client'), 32)
+    if client:
+        fp = session_fingerprint(messages)
+        core = fp[3:] if fp.startswith('fp-') else fp
+        return f'sid-{client}-{core}', 'client'
+
+    # ③ 指纹兜底
+    return session_fingerprint(messages), 'fingerprint'
+
+
 def session_fingerprint(messages):
     """推断会话指纹。
 
@@ -1096,8 +1150,22 @@ class Handler(BaseHTTPRequestHandler):
 
         task = user_text_of(messages)
 
-        # ── 会话指纹 + 历史量化（会话隔离）──
-        sid = session_fingerprint(messages)
+        # ── 会话标识 + 历史量化（会话隔离）──
+        # 优先客户端显式传的 ID，其次客户端标识，最后指纹推断
+        sid, sid_src = resolve_session_id(
+            messages, self.headers, body)
+        if sid_src != 'fingerprint':
+            log(f'会话标识[{sid_src}]: {sid}')
+
+        # 服务端按 SID 补历史：让"会话隔离"真正意味着"历史能找回"
+        if gov.get('historyInjectFromStore'):
+            try:
+                messages, injected = self._load_history_from_store(
+                    sid, messages, gov)
+                if injected:
+                    log(f'从库补历史 {injected} 条（sid={sid}）')
+            except Exception as e:
+                log(f'补历史失败（忽略）: {e}')
         history_note = None
         if gov.get('historyEnabled', True) and isinstance(messages, list):
             try:
@@ -2339,6 +2407,80 @@ class Handler(BaseHTTPRequestHandler):
         log(f'RAG问答 [{sid[:12]}] "{q[:30]}" → '
             f'{len(r.get("evidence") or [])} 条证据 / {r.get("ms")}ms')
         self.send_json(200, r)
+
+    def _load_history_from_store(self, sid, messages, gov):
+        """从 rag.db 按 sid 找回历史消息，补到 messages 前面。
+
+        返回 (新 messages, 补了几条)。
+        客户端已带的同内容消息会被去重，不会重复。
+        """
+        max_n = int(gov.get('historyInjectMax', 20))
+        if max_n <= 0:
+            return messages, 0
+
+        # 客户端已带的消息指纹（用于去重）
+        def _fp(role, text):
+            return role + '|' + hashlib.sha256(
+                text.encode('utf-8', 'replace')).hexdigest()[:16]
+
+        seen = set()
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            role = m.get('role') or ''
+            if role in ('system', 'developer'):
+                continue
+            c = m.get('content')
+            text = c if isinstance(c, str) else (
+                json.dumps(c, ensure_ascii=False) if c else '')
+            if text:
+                seen.add(_fp(role, text))
+
+        # 从库里取最近记录
+        try:
+            conn = RS.connect()
+            try:
+                RS.purge_expired(conn)
+                rows = conn.execute(
+                    'SELECT kind, body, created_at, seq FROM records_v2 '
+                    'WHERE session_id=? ORDER BY created_at DESC, seq DESC '
+                    'LIMIT ?', (sid, max_n * 3)).fetchall()
+            finally:
+                conn.close()
+        except Exception as e:
+            log(f'补历史读取失败（忽略）: {e}')
+            return messages, 0
+
+        # 按时间正序还原，去重
+        picked = []
+        for kind, body, _ca, _seq in reversed(rows):
+            role = kind if kind in ('user', 'assistant') else None
+            if not role:
+                continue
+            text = (body or '')[:4000]
+            if not text:
+                continue
+            fp = _fp(role, text)
+            if fp in seen:
+                continue
+            seen.add(fp)
+            picked.append({'role': role, 'content': text})
+            if len(picked) >= max_n:
+                break
+
+        if not picked:
+            return messages, 0
+
+        # 找插入点：第一个非 system 消息之前
+        out = list(messages)
+        ins = 0
+        for i, m in enumerate(out):
+            if isinstance(m, dict) and m.get('role') not in (
+                    'system', 'developer'):
+                ins = i
+                break
+        out[ins:ins] = picked
+        return out, len(picked)
 
     def _archive_messages(self, sid, messages, gov, task=''):
         """把消息入库（不替换），供后续检索。

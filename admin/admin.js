@@ -1843,7 +1843,9 @@ function chatCurSession(){
 }
 
 function chatNewSession(silent){
-  var id = 'c' + Date.now().toString(36);
+  // 会话 ID 用时间戳+随机，保证唯一且可读
+  var id = 'chat-' + Date.now().toString(36)
+    + '-' + Math.random().toString(36).slice(2, 6);
   CHAT.sessions.unshift({id: id, title: '\u65b0\u4f1a\u8bdd', messages: []});
   CHAT.cur = id;
   chatSave();
@@ -2001,7 +2003,12 @@ async function chatSend(){
   try{
     var r = await fetch('/v1/chat/completions', {
       method: 'POST',
-      headers: {'Content-Type': 'application/json'},
+      headers: {
+        'Content-Type': 'application/json',
+        // 显式会话 ID：服务端据此隔离历史，不靠指纹推断
+        'X-GlassBox-Session': CHAT.cur,
+        'X-GlassBox-Client': 'glassbox-chat-ui'
+      },
       body: JSON.stringify(body),
       signal: CHAT.abort.signal
     });
