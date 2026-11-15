@@ -1802,6 +1802,12 @@ class Handler(BaseHTTPRequestHandler):
                     results.append({
                         'session': s,
                         'origRecords': st['origRecords'],
+                        'newRecords': st.get('newRecords', 0),
+                        'knownRecords': st.get('knownRecords', 0),
+                        'goneRecords': st.get('goneRecords', 0),
+                        'noChange': st.get('noChange', False),
+                        'incremental': st.get('incremental', False),
+                        'message': st.get('message', ''),
                         'origUnits': st['origUnits'],
                         'deduped': st['deduped'],
                         'keptRecords': st['keptRecords'],

@@ -293,6 +293,27 @@ PROMPT_TOPIC = '''把下面同一业务主题的多段摘要提炼成方法论�
 
 只输出方法论正文，不要任何前缀或解释。'''
 
+# 增量融合：旧方法论 + 新分组摘要 → 更新后的方法论
+# 关键要求：不能丢失旧方法论里的任何结论，只能补充、合并、去重
+PROMPT_TOPIC_MERGE = '''把一段已有的方法论与新增的摘要**融合**成更新后的方法论。
+
+严格要求：
+1. **绝不能丢失旧方法论里已有的结论、数字、配置值、坑**
+2. 新的摘要如果提供了新结论，补充进去
+3. 如果新旧重复，合并成一条（不要重复列出）
+4. 如果新旧冲突，保留两者并标注「另有说法」
+5. 按"核心做法 / 关键参数 / 常见问题"三块组织
+6. 控制在 700 字以内，用中文
+
+主题：{biz}
+
+===== 已有方法论 =====
+{old}
+
+===== 新增摘要 =====
+{new}
+'''
+
 
 def llm_summarize(prompt, model_cfg, timeout=120):
     """调本地模型做提炼。失败返回 None。"""
@@ -347,6 +368,54 @@ def _artifact_stats(conn, session_id):
 
 
 
+def _known_hashes(conn, session_id):
+    """读取已有整理产物覆盖的全部记录 hash。"""
+    known = set()
+    try:
+        for (h,) in conn.execute(
+                'SELECT hashes FROM rag_groups WHERE session_id=?',
+                (session_id,)):
+            if not h:
+                continue
+            try:
+                arr = json.loads(h)
+                if isinstance(arr, list):
+                    known.update(str(x) for x in arr)
+            except (json.JSONDecodeError, TypeError):
+                # 兼容逗号分隔的旧格式
+                known.update(x.strip() for x in str(h).split(',') if x.strip())
+    except Exception:
+        pass
+    return known
+
+
+def _existing_groups(conn, session_id, biz):
+    """取某 biz 下已有的分组摘要（用于合并主题方法论）。"""
+    out = []
+    try:
+        for (sm, ua) in conn.execute(
+                'SELECT summary, units_after FROM rag_groups '
+                'WHERE session_id=? AND biz=? ORDER BY id', (session_id, biz)):
+            out.append({'summary': sm or '', 'units': int(ua or 0)})
+    except Exception:
+        pass
+    return out
+
+
+def _existing_topic(conn, session_id, biz):
+    """取某 biz 已有主题方法论。"""
+    try:
+        r = conn.execute(
+            'SELECT methodology, units_after, n_groups FROM rag_topics '
+            'WHERE session_id=? AND biz=?', (session_id, biz)).fetchone()
+        if r:
+            return {'methodology': r[0] or '', 'units': int(r[1] or 0),
+                    'groups': int(r[2] or 0)}
+    except Exception:
+        pass
+    return None
+
+
 def consolidate(conn, session_id, use_llm=True, dry=False, progress=None,
                 force=False):
     """整理指定会话。返回统计。
@@ -376,37 +445,55 @@ def consolidate(conn, session_id, use_llm=True, dry=False, progress=None,
             'keptArtifacts': _artifact_stats(conn, session_id),
         }
 
-    # 已有方法论 vs 当前原始记录：防止降级
-    if not dry and not force:
-        st = _artifact_stats(conn, session_id)
-        if st['sources'] and len(rows) < st['sources'] * 0.6:
-            return {
-                'error': (f'原始记录显著减少（当前 {len(rows)} 条，'
-                          f'上次整理用了 {st["sources"]} 条），'
-                          f'重新整理会丢失已有方法论（{st["biz"]} 个主题 / '
-                          f'{st["units"]} 单位）。'
-                          f'如确认要覆盖，请传 force=True。'),
-                'protected': True,
-                'currentRecords': len(rows),
-                'keptArtifacts': st,
-            }
+    # ══════════ 增量 diff ══════════
+    # 已有产物覆盖的 hash（这些记录已经提炼过，不再重复处理）
+    known = _known_hashes(conn, session_id)
+
+    cur_hashes = {r[0] for r in rows}
+    new_rows = [r for r in rows if r[0] not in known]
+    gone = known - cur_hashes          # 已被 TTL 清掉的原始记录
+
+    st_old = _artifact_stats(conn, session_id)
+
+    # 没有新记录 → 无事可做（秒级返回，不是错误）
+    if not new_rows:
+        # 字段需与正常路径完全一致，否则调用方 KeyError
+        return {
+            'session': session_id,
+            'incremental': True,
+            'noChange': True,
+            'origRecords': len(rows),
+            'origUnits': sum(r[3] for r in rows),
+            'deduped': 0,
+            'keptRecords': len(rows),
+            'scoredHigh': 0, 'scoredMid': 0, 'scoredLow': 0, 'unscored': 0,
+            'droppedByScore': 0,
+            'knownRecords': len(known),
+            'newRecords': 0,
+            'goneRecords': len(gone),
+            'keptArtifacts': st_old,
+            'groups': 0,
+            'topics': [],
+            'groupUnits': 0,
+            'topicUnits': 0,
+            'ratioGroup': 0, 'ratioTopic': 0,
+            'method': 'llm' if use_llm else 'rule',
+            'message': (f'没有新增记录（当前 {len(rows)} 条，'
+                        f'已整理 {len(known)} 条）。已有方法论保持不变。'),
+        }
 
     orig_n = len(rows)
     orig_u = sum(r[3] for r in rows)
 
-    # ① 去重
-    kept, merged = dedupe(rows)
+    # ① 只对新增记录去重
+    kept, merged = dedupe(new_rows)
 
-    # ② 按人工评分过滤（评分是整理工具的输入）
-    #    ≥70 高分：事实密集，必留
-    #    40-69  : 正常处理
-    #    <40    : 噪音/过程内容，只在组内没有高分记录时才用
+    # ② 按人工评分过滤（规则不变）
     high = [r for r in kept if len(r) > 6 and r[6] is not None and r[6] >= 70]
     mid = [r for r in kept if len(r) > 6 and r[6] is not None and 40 <= r[6] < 70]
     low = [r for r in kept if len(r) > 6 and r[6] is not None and r[6] < 40]
     unscored = [r for r in kept if len(r) <= 6 or r[6] is None]
 
-    # 低分记录直接降权：只有在高分+中分不足时才补充
     usable = high + mid + unscored
     if not usable:
         usable = low
@@ -436,11 +523,15 @@ def consolidate(conn, session_id, use_llm=True, dry=False, progress=None,
         'groupUnits': 0,
         'topicUnits': 0,
         'method': 'llm' if use_llm else 'rule',
+        'incremental': True,
+        'newRecords': len(new_rows),
+        'knownRecords': len(known),
+        'goneRecords': len(gone),
     }
 
-    if not dry:
-        conn.execute('DELETE FROM rag_groups WHERE session_id=?', (session_id,))
-        conn.execute('DELETE FROM rag_topics WHERE session_id=?', (session_id,))
+    # 增量模式：不删除任何已有产物。
+    # 新分组追加进去，主题方法论用「旧 + 新」融合。
+    # 原始记录被 TTL 清掉也不影响已有方法论（那正是知识固化）。
 
     now = int(time.time())
 
@@ -496,41 +587,67 @@ def consolidate(conn, session_id, use_llm=True, dry=False, progress=None,
             stats['groups'] += 1
             stats['groupUnits'] += s_u
 
-        # L2 主题方法论
+        # L2 主题方法论：增量融合（旧方法论 + 新分组摘要）
         if biz_groups:
-            joined = '\n\n'.join(
-                f'（{i+1}）{b["summary"]}' for i, b in enumerate(biz_groups))
+            old_topic = _existing_topic(conn, session_id, biz)
+            old_groups = _existing_groups(conn, session_id, biz)
+
+            joined_new = '\n\n'.join(
+                f'（新增{i+1}）{b["summary"]}' for i, b in enumerate(biz_groups))
+
             method_text = None
-            if use_llm and llm_cfg and len(biz_groups) >= 2:
+            if use_llm and llm_cfg:
                 if progress:
-                    progress(f'{biz} 主题方法论提炼中…')
-                method_text = llm_summarize(
-                    PROMPT_TOPIC.format(biz=biz, summaries=joined), llm_cfg)
+                    progress(f'{biz} 主题方法论融合中…')
+                if old_topic and old_topic.get('methodology'):
+                    # 有旧方法论 → 融合，不丢已有知识
+                    method_text = llm_summarize(
+                        PROMPT_TOPIC_MERGE.format(
+                            biz=biz,
+                            old=old_topic['methodology'][:3000],
+                            new=joined_new),
+                        llm_cfg)
+                elif len(biz_groups) >= 2:
+                    method_text = llm_summarize(
+                        PROMPT_TOPIC.format(biz=biz, summaries=joined_new),
+                        llm_cfg)
+
             if not method_text:
-                # 规则模式：不硬截断，提取要点清单
-                # 每个分组的首句 + 关键实体，形成可读的要点列表
+                # 规则模式：旧要点 + 新要点拼接（保留旧内容）
                 lines = []
-                for i, b in enumerate(biz_groups, 1):
+                n0 = 0
+                if old_topic and old_topic.get('methodology'):
+                    for ln in old_topic['methodology'].split('\n'):
+                        ln = ln.strip()
+                        if ln and not ln.startswith('【'):
+                            lines.append(ln)
+                            n0 += 1
+                for b in biz_groups:
                     first = (b['summary'] or '').split('\n')[0].strip()
                     if first:
-                        lines.append(f'{i}. {first[:150]}')
-                method_text = f'【{biz}】共 {len(biz_groups)} 个分组\n' + '\n'.join(lines)
+                        lines.append(f'{len(lines)+1}. {first[:150]}')
+                total_g = (old_topic['groups'] if old_topic else 0) + len(biz_groups)
+                method_text = (f'【{biz}】共 {total_g} 个分组（累计）\n'
+                               + '\n'.join(lines))
 
             t_u = RS.u16(method_text)
+            # units_before 用新分组的原始体积
             g_u_total = sum(b['units'] for b in biz_groups)
+            total_groups = (old_topic['groups'] if old_topic else 0) + len(biz_groups)
 
             if not dry:
                 conn.execute(
                     'INSERT OR REPLACE INTO rag_topics(session_id,biz,'
                     'n_groups,units_before,units_after,methodology,keywords,'
                     'updated_at) VALUES(?,?,?,?,?,?,?,?)',
-                    (session_id, biz, len(biz_groups), g_u_total, t_u,
+                    (session_id, biz, total_groups, g_u_total, t_u,
                      method_text, json.dumps(_keywords(method_text),
                                              ensure_ascii=False), now))
 
             stats['topicUnits'] += t_u
             stats['topics'].append({
-                'biz': biz, 'groups': len(biz_groups),
+                'biz': biz, 'groups': total_groups,
+                'newGroups': len(biz_groups),
                 'records': len(recs),
                 'unitsBefore': g_u_total, 'unitsAfter': t_u,
                 'ratio': round(g_u_total / max(t_u, 1), 1),
