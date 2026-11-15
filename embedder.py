@@ -89,7 +89,10 @@ def local_available(model_dir=None):
 class RemoteEmbedder:
     """外部 OpenAI 兼容 embedding API。"""
 
-    def __init__(self, url, sk='', model='', dim=0, timeout=60, batch=64):
+    # batch 默认 1：实测部分 embedding 服务（如 10.168.3.165:11888）
+    # 批处理会污染向量（同一句在批次内与单条算出的向量 cos 仅 0.30-0.95）。
+    # 单条请求确定性且正确，串行虽慢但可靠。
+    def __init__(self, url, sk='', model='', dim=0, timeout=60, batch=1):
         u = str(url or '').rstrip('/')
         if not u:
             raise ValueError('remote embedding 需要 url')
@@ -176,7 +179,8 @@ class Embedder:
             try:
                 self.backend = RemoteEmbedder(
                     cfg.get('url'), cfg.get('sk'), cfg.get('model'),
-                    cfg.get('dim'), int(cfg.get('timeoutSec') or 60))
+                    cfg.get('dim'), int(cfg.get('timeoutSec') or 60),
+                    int(cfg.get('batch') or 1))
                 self.kind = 'remote'
                 return
             except Exception as e:
@@ -202,7 +206,8 @@ class Embedder:
             try:
                 self.backend = RemoteEmbedder(
                     cfg.get('url'), cfg.get('sk'), cfg.get('model'),
-                    cfg.get('dim'), int(cfg.get('timeoutSec') or 60))
+                    cfg.get('dim'), int(cfg.get('timeoutSec') or 60),
+                    int(cfg.get('batch') or 1))
                 self.kind = 'remote'
                 self.error = ''
                 return
@@ -243,7 +248,8 @@ def probe(cfg=None):
         try:
             e = RemoteEmbedder(
                 cfg.get('url'), cfg.get('sk'), cfg.get('model'),
-                cfg.get('dim'), int(cfg.get('timeoutSec') or 20))
+                cfg.get('dim'), int(cfg.get('timeoutSec') or 20),
+                int(cfg.get('batch') or 1))
             v = e.embed_query('probe')
             remote_dim = len(v)
             remote_ok = remote_dim > 0

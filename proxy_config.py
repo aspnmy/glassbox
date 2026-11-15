@@ -68,7 +68,11 @@ DEFAULTS = {
         'sk': '',
         'model': '',             # 如 text-embedding-3-small
         'timeoutSec': 60,
-        'batch': 64,
+        # 批处理大小。默认 1（串行）：
+        # 实测 10.168.3.165:11888 等服务批处理会污染向量，
+        # 同一句在批次内 vs 单条算出的向量 cos 仅 0.30-0.95。
+        # 若服务确认支持批处理可调大提速。
+        'batch': 1,
         'fallbackLocal': True,   # remote 失败时是否回退本地
     },
     'governance': {
