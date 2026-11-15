@@ -458,15 +458,30 @@ def score_tools(cfg, task, tools):
     except Exception as e:
         log(f'SQLite 缓存读取失败（忽略）: {e}')
 
-    per = max(5, int(sc['maxPerChunk']))
-    conc = max(1, int(sc['concurrency']))
+    # ── 后端分流：laya 一次请求全工具（其最优用法），openai 分片并发 ──
+    backend = str(sc.get('backend') or 'openai').lower()
+
+    if backend == 'laya':
+        # laya 单次请求处理全部工具，无需分片
+        per = len(tools)
+        conc = 1
+    else:
+        per = max(5, int(sc['maxPerChunk']))
+        conc = max(1, int(sc['concurrency']))
     chunks = [tools[i:i + per] for i in range(0, len(tools), per)]
 
     t0 = time.time()
     scores = {}
     failed = 0
+
+    def _run_chunk(chunk):
+        if backend == 'laya':
+            import score_laya
+            return score_laya.score_chunk_laya(cfg, task, chunk)
+        return score_chunk(cfg, task, chunk)
+
     with ThreadPoolExecutor(max_workers=conc) as ex:
-        futs = {ex.submit(score_chunk, cfg, task, c): i
+        futs = {ex.submit(_run_chunk, c): i
                 for i, c in enumerate(chunks)}
         for f in as_completed(futs):
             try:
@@ -481,7 +496,7 @@ def score_tools(cfg, task, tools):
         s['scoringCalls'] += len(chunks)
         s['scoringMs'] += ms
 
-    log(f'评分完成 {len(tools)} 工具 / {len(chunks)} 片 / '
+    log(f'评分完成[{backend}] {len(tools)} 工具 / {len(chunks)} 片 / '
         f'并发{conc} | {ms}ms | 失败{failed}片')
 
     if scores and failed < len(chunks):
@@ -3283,8 +3298,27 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 </div>
 
 <h2>① 评分模型 <span class="tag">用于工具关联打分</span></h2>
-<div class="hint">工具缩水前先调此模型给每个工具打 0-100 分，低于阈值的剔除。分片并行调用。</div>
+<div class="hint">工具缩水前先给每个工具打 0-100 分，低于阈值的剔除。
+  <b>打分后端可切换</b>：可以调 OpenAI 兼容模型，也可以调 laya 决策模型。</div>
 
+<div class="row">
+  <div style="flex:1.2">
+    <label for="s_backend">打分后端 <span class="en">backend</span></label>
+    <select id="s_backend" onchange="toggleScoringBackend()">
+      <option value="openai">OpenAI 兼容 —— 分片并发，精度高</option>
+      <option value="laya">laya 决策模型（fastapi）—— 一次全量，快</option>
+    </select>
+    <div class="hint">选择后只需填对应后端的地址参数</div>
+  </div>
+  <div style="flex:2">
+    <label>当前后端说明</label>
+    <div id="s_backendTip" style="font-size:11px;color:#8b949e;
+      background:#0d1117;border:1px solid #21262d;border-radius:4px;
+      padding:8px;line-height:1.6"></div>
+  </div>
+</div>
+
+<div id="scoringOpenAIBox">
 <label for="s_url">接口地址 <span class="en">url</span></label>
 <input id="s_url" placeholder="http://10.168.3.123:31400/v1">
 <div class="hint">评分模型所在网关的 OpenAI 兼容端点，需以 <code>/v1</code> 结尾</div>
@@ -3313,6 +3347,34 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <label for="s_thr">保留分数阈值 <span class="en">threshold</span></label>
     <input id="s_thr" type="number" value="80" min="0" max="100">
     <div class="hint">≥此分的工具保留，低于则剔除</div>
+  </div>
+</div>
+</div>
+
+<div id="scoringLayaBox" style="display:none">
+  <div class="hint" style="border-left:2px solid #f0883e;padding-left:12px">
+    使用 ③-b 区配置的 laya 决策模型打分。无需重复填写地址，
+    只需在下方确认启用并设置阈值。
+    <br><br>
+    <b style="color:#f0883e">精度说明</b>：laya 是 0.6B 轻量决策模型，
+    在"任务-工具语义匹配"上精度有限（实测准确率 48-75%，倾向高召回）。
+    适合作为粗筛或大模型不可用时的兜底，不建议独自承担缩水职责。
+  </div>
+  <div class="row" style="margin-top:10px">
+    <div>
+      <label for="s_layaStatus">laya 服务状态</label>
+      <div id="s_layaStatus" style="font-size:11px;color:#8e949e;
+        padding:6px 0">未检查</div>
+    </div>
+    <div>
+      <label for="s_thr2">保留分数阈值 <span class="en">threshold</span></label>
+      <input id="s_thr2" type="number" value="80" min="0" max="100">
+      <div class="hint">laya 三档映射：直接需要=95 / 可能有用=60 / 完全无关=10</div>
+    </div>
+    <div style="display:flex;align-items:flex-end">
+      <button type="button" class="env-btn" style="padding:6px 14px"
+              onclick="checkLayaScoring()">检查 laya</button>
+    </div>
   </div>
 </div>
 
@@ -4800,6 +4862,53 @@ async function envAction(action){
   }
 }
 
+function toggleScoringBackend(){
+  var be = ($('s_backend') || {}).value || 'openai';
+  var oBox = $('scoringOpenAIBox');
+  var lBox = $('scoringLayaBox');
+  var tip = $('s_backendTip');
+  if(oBox) oBox.style.display = (be === 'openai') ? 'block' : 'none';
+  if(lBox) lBox.style.display = (be === 'laya') ? 'block' : 'none';
+
+  // 阈值输入框同步
+  if(be === 'laya' && $('s_thr') && $('s_thr2')){
+    $('s_thr2').value = $('s_thr').value;
+  } else if(be === 'openai' && $('s_thr') && $('s_thr2')){
+    $('s_thr').value = $('s_thr2').value;
+  }
+
+  if(tip){
+    if(be === 'openai'){
+      tip.innerHTML = '调 OpenAI 兼容接口打分。<b>分片并发</b>（默认每片 25 个工具、'
+        + '并发 6），实测比串行快 8 倍。精度最高，但小模型延迟波动大（7-76 秒/片）。';
+    } else {
+      tip.innerHTML = '调 <b>laya 决策模型</b>（fastapi /v1/systemone）打分。'
+        + '<b>一次请求提交全部工具</b>（laya 最优用法，实测 47ms/个）。'
+        + '速度快，但精度有限（48-75%），倾向高召回。';
+    }
+  }
+}
+
+async function checkLayaScoring(){
+  var box = $('s_layaStatus');
+  box.textContent = '检查中…';
+  try{
+    var r = await fetch('/admin/laya/probe');
+    var d = await r.json();
+    if(d.ready){
+      var ms = d.decision ? d.decision.ms : 0;
+      box.innerHTML = '<span style="color:#3fb950">\u2713 可用</span> '
+        + '<span style="color:#6e7681">' + (d.configured || '') + '</span> '
+        + '<span style="color:#6e7681">' + ms + 'ms</span>';
+    } else {
+      box.innerHTML = '<span style="color:#f85149">\u2717 不可用</span> '
+        + '<span style="color:#6e7681">请先在 ③-b 配置 laya 服务地址</span>';
+    }
+  }catch(e){
+    box.innerHTML = '<span style="color:#f85149">检查失败: ' + e.message + '</span>';
+  }
+}
+
 function toggleLayaDeploy(){
   var el = $('layaDeploy');
   if(!el) return;
@@ -5062,6 +5171,12 @@ async function load(){
   $('w_url').value=wk.url||''; $('w_sk').value=wk.sk||'';
   $('w_model').value=wk.model||'';
 
+  // 评分后端
+  const sc0 = c.scoring || {};
+  if($('s_backend')) $('s_backend').value = sc0.backend || 'openai';
+  if($('s_thr2') && sc0.threshold != null) $('s_thr2').value = sc0.threshold;
+  toggleScoringBackend();
+
   const ly = (c.governance || {}).laya || {};
   if($('ly_url')) $('ly_url').value = ly.url || '';
   if($('ly_fallback')) $('ly_fallback').value = ly.fallbackUrl || '';
@@ -5125,9 +5240,11 @@ async function save(){
   const body={
     proxy:{host:$('p_host').value,port:+$('p_port').value,
       sk:$('p_sk').value,requireSk:$('p_requiresk').value==='1'},
-    scoring:{url:$('s_url').value,sk:$('s_sk').value,model:$('s_model').value,
-      maxPerChunk:+$('s_chunk').value,concurrency:+$('s_conc').value,
-      threshold:+$('s_thr').value},
+    scoring:{backend:$('s_backend').value,
+      threshold:+((($('s_backend').value||'')==='laya'
+        ? ($('s_thr2')||{}).value : ($('s_thr')||{}).value)||80),
+      url:$('s_url').value,sk:$('s_sk').value,model:$('s_model').value,
+      maxPerChunk:+$('s_chunk').value,concurrency:+$('s_conc').value},
     working:{url:$('w_url').value,sk:$('w_sk').value,model:$('w_model').value},
     embedding:{provider:$('e_provider').value,dim:+$('e_dim').value,
       modelDir:$('e_dir').value,url:$('e_url').value,

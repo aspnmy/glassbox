@@ -40,6 +40,10 @@ DEFAULTS = {
         'alias': 'aspnmy/glassbox-20261114',
     },
     'scoring': {
+        # 打分后端：
+        #   openai  OpenAI 兼容接口（分片并发，准确但不稳定）
+        #   laya    fastapi/laya 决策模型（一次全量，快但精度有限）
+        'backend': 'openai',
         'url': 'http://10.168.3.123:31400/v1',
         'sk': '',
         'model': 'aspnmy/qwen3.8-27b-local',
