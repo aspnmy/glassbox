@@ -81,9 +81,11 @@ DIM_EXPECT = 1024      # Qwen3-Embedding-0.6B 输出维度
 
 
 class Embedder:
-    def __init__(self, model_dir=None, max_len=MAX_LEN, quantized=True):
+    def __init__(self, model_dir=None, max_len=MAX_LEN, quantized=True,
+                 batch_size=16):
         self.model_dir = model_dir or MODEL_DIR
         self.max_len = max_len
+        self.batch_size = max(1, int(batch_size or 16))
 
         onnx_path = self._find_onnx(quantized)
         tok_path = os.path.join(self.model_dir, 'tokenizer.json')
@@ -188,9 +190,34 @@ class Embedder:
         norm[norm == 0] = 1.0
         return emb / norm
 
-    def embed_documents(self, texts):
-        """文档侧向量（不加指令前缀）。返回 numpy [N, D]。"""
-        return self._encode(texts, is_query=False)
+    def embed_documents(self, texts, batch_size=None):
+        """文档侧向量（不加指令前缀）。返回 numpy [N, D]。
+
+        必须分批：一次性编码大量文本会 OOM。
+        实测 170 条 × 512 token 需要单次分配 312MB，
+        超出可用内存直接崩（Failed to allocate memory for
+        requested buffer of size 311951360）。
+
+        默认每批 16 条，峰值内存约 40MB。
+        """
+        import numpy as np
+
+        if isinstance(texts, str):
+            texts = [texts]
+        texts = list(texts)
+        if not texts:
+            return np.zeros((0, self.dim()), dtype=np.float32)
+
+        bs = int(batch_size or self.batch_size or 16)
+        bs = max(1, min(bs, 64))
+
+        if len(texts) <= bs:
+            return self._encode(texts, is_query=False)
+
+        parts = []
+        for i in range(0, len(texts), bs):
+            parts.append(self._encode(texts[i:i + bs], is_query=False))
+        return np.vstack(parts)
 
     def embed_query(self, text):
         """查询侧向量（加指令前缀）。返回 numpy [D]。"""
