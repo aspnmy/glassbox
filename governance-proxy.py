@@ -976,6 +976,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
             return
+        if p == '/admin/rag/clean':
+            self.handle_rag_clean(raw)
+            return
         if p == '/admin/cost/clear':
             self.handle_cost_clear()
             return
@@ -1295,6 +1298,147 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── RAG 清理（面板按钮触发）──
+    def handle_rag_clean(self, raw):
+        """POST /admin/rag/clean
+
+        body: {level?: 'noise'|'log'|'all', byScore?: int,
+               preview?: bool, session?: str, vacuum?: bool}
+        """
+        try:
+            prm = json.loads(raw.decode('utf-8')) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prm = {}
+
+        try:
+            import rag_clean as RCL
+        except ImportError as e:
+            self.send_json(500, {'error': {
+                'message': f'无法加载清理模块: {e}'}})
+            return
+
+        level = prm.get('level') or None
+        by_score = prm.get('byScore')
+        preview = bool(prm.get('preview'))
+        session = prm.get('session') or None
+        do_vacuum = bool(prm.get('vacuum'))
+
+        if not level and by_score is None:
+            self.send_json(400, {'error': {
+                'message': '需要 level 或 byScore 参数'}})
+            return
+
+        conn = RS.connect()
+        try:
+            records, _agg, _r = RCL.scan(conn)
+            if session:
+                records = [r for r in records if r['session'] == session]
+
+            targets = []
+            if level == 'noise':
+                targets = [r for r in records if r['cat'] == 'noise']
+            elif level == 'log':
+                targets = [r for r in records
+                           if r['cat'] in ('noise', 'log')]
+            elif level == 'all':
+                targets = [r for r in records if r['cat'] != 'knowledge']
+
+            if by_score is not None:
+                rows = conn.execute(
+                    'SELECT session_id, hash, kind, units, human_score, '
+                    'substr(COALESCE(summary,body),1,70) FROM records_v2 '
+                    'WHERE human_score IS NOT NULL AND human_score <= ?',
+                    (int(by_score),)).fetchall()
+                for sid, h, kind, units, sc, prev in rows:
+                    targets.append({
+                        'session': sid, 'hash': h, 'kind': kind,
+                        'units': int(units or 0), 'cat': 'scored',
+                        'reason': f'评分{sc}', 'preview': prev or ''})
+
+            seen = set()
+            uniq = []
+            for t in targets:
+                k = (t['session'], t['hash'])
+                if k in seen:
+                    continue
+                seen.add(k)
+                uniq.append(t)
+            targets = uniq
+
+            by_reason = {}
+            for t in targets:
+                by_reason[t['reason']] = by_reason.get(t['reason'], 0) + 1
+            total_u = sum(t['units'] for t in targets)
+
+            if preview:
+                self.send_json(200, {
+                    'ok': True, 'preview': True,
+                    'count': len(targets), 'units': total_u,
+                    'byReason': by_reason,
+                    'samples': [
+                        {'cat': t['cat'], 'units': t['units'],
+                         'reason': t['reason'], 'preview': t['preview']}
+                        for t in targets[:20]],
+                    'message': f'将清理 {len(targets)} 条 / {total_u:,} 单位',
+                })
+                return
+
+            n = 0
+            for t in targets:
+                try:
+                    conn.execute(
+                        'DELETE FROM records_v2 WHERE session_id=? AND hash=?',
+                        (t['session'], t['hash']))
+                    conn.execute(
+                        'DELETE FROM vectors_v2 WHERE session_id=? AND hash=?',
+                        (t['session'], t['hash']))
+                    n += 1
+                except Exception:
+                    pass
+
+            # 同步计数与清理孤儿
+            for sid, cnt, u in conn.execute(
+                    'SELECT session_id, COUNT(*), COALESCE(SUM(units),0) '
+                    'FROM records_v2 GROUP BY session_id').fetchall():
+                nv = conn.execute(
+                    'SELECT COUNT(*) FROM vectors_v2 WHERE session_id=?',
+                    (sid,)).fetchone()[0]
+                conn.execute(
+                    'UPDATE sessions_v2 SET n_records=?, n_vectors=?, units=? '
+                    'WHERE session_id=?', (cnt, nv, u, sid))
+            conn.execute(
+                'DELETE FROM vectors_v2 WHERE NOT EXISTS ('
+                ' SELECT 1 FROM records_v2 r WHERE '
+                ' r.session_id = vectors_v2.session_id '
+                ' AND r.hash = vectors_v2.hash)')
+            conn.execute(
+                'DELETE FROM sessions_v2 WHERE session_id NOT IN ('
+                ' SELECT DISTINCT session_id FROM records_v2)')
+            conn.commit()
+
+            if do_vacuum:
+                try:
+                    conn.execute('VACUUM')
+                except Exception:
+                    pass
+
+            left = conn.execute(
+                'SELECT COUNT(*), COALESCE(SUM(units),0) '
+                'FROM records_v2').fetchone()
+            log(f'清理 {n} 条，剩余 {left[0]} 条 / {left[1]} 单位')
+
+            self.send_json(200, {
+                'ok': True, 'preview': False,
+                'deleted': n, 'byReason': by_reason,
+                'left': {'records': left[0], 'units': left[1]},
+                'message': f'已清理 {n} 条，剩余 {left[0]} 条',
+            })
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'清理失败: {type(e).__name__}: {e}'}})
+        finally:
+            conn.close()
 
     # ── RAG 整理（面板按钮触发）──
     def handle_rag_consolidate(self, raw):
@@ -2680,6 +2824,19 @@ button:hover{background:#2ea043}
 .score-btn.clear{background:#21262d}
 .score-cur{font-size:12px;color:#3fb950;font-family:ui-monospace;
   margin-left:6px;min-width:50px}
+#cleanBar{background:#0d1117;border:1px solid #3d2f2f;border-radius:6px;
+  padding:14px;margin:12px 0}
+#cleanBar .row2{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+#cleanBar .row2>div{flex:1;min-width:150px}
+#cleanBar label{margin:0 0 4px;font-size:11px}
+#cleanBar select{padding:6px 8px;font-size:12px;margin:0}
+#clnStatus{margin-top:10px;font-size:12px;display:none}
+#clnStatus.show{display:block}
+#clnStatus .line{padding:3px 0;color:#8b949e;font-family:ui-monospace,monospace;
+  font-size:11px}
+#clnStatus .ok{color:#3fb950}
+#clnStatus .err{color:#f85149}
+#clnStatus .warn{color:#d29922}
 #consolBar{background:#0d1117;border:1px solid #30363d;border-radius:6px;
   padding:14px;margin:12px 0}
 #consolBar .row2{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
@@ -3085,6 +3242,38 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 低分=噪音可合并。打分结果存在 rag.db 的 human_score 字段。</div>
 
 <div id="ragStats"></div>
+
+<div id="cleanBar">
+  <div class="row2">
+    <div>
+      <label>清理档位 <span class="en">level</span></label>
+      <select id="clnLevel">
+        <option value="noise">noise —— 只清噪音（框架注入/空内容）</option>
+        <option value="log" selected>log —— 清噪音+操作日志（推荐）</option>
+        <option value="all">all —— 只留知识（最激进）</option>
+      </select>
+    </div>
+    <div>
+      <label>或按评分清理 <span class="en">byScore</span></label>
+      <select id="clnScore">
+        <option value="">不按评分</option>
+        <option value="0">评分 = 0</option>
+        <option value="20">评分 ≤ 20</option>
+        <option value="40">评分 ≤ 40</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:flex-end;gap:6px">
+      <button class="env-btn" style="background:#21262d" onclick="runClean(true)">预览</button>
+      <button class="env-btn" style="background:#8b2c2c" onclick="runClean(false)">执行清理</button>
+    </div>
+  </div>
+  <div class="hint" style="margin-top:8px">
+    <b>RAG 是有价值的方法论库，不是会话垃圾场。</b>
+    知识 = 用户需求 + 助手结论；日志 = 操作记录 + 命令输出；噪音 = 框架注入。
+    清理前会自动跳过 config/decision/reference 类型与人工高分记录。
+  </div>
+  <div id="clnStatus"></div>
+</div>
 
 <div id="ragFilters">
   <div><label>会话</label><select id="rfSession" onchange="loadRag(0)"></select></div>

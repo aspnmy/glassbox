@@ -516,7 +516,8 @@ def score_stats(conn, session_id=None):
         'scored': scored,
         'unscored': total - scored,
         'progress': round(scored / max(total, 1) * 100, 1),
-        'avgScore': round(avg, 1) if avg else None,
+        # 注意：avg 为 0 是有效值（全是 0 分），不能用 if avg 判断
+        'avgScore': round(avg, 1) if avg is not None else None,
         'dist': dist,
     }
 
