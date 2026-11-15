@@ -60,6 +60,19 @@ NOISE_PATTERNS = [
     (r'^Elapsed since the preceding step', '框架注入耗时'),
 ]
 
+# 测试残留特征：测试脚本用 rag_store 直接存的内容
+TEST_RESIDUE_PATTERNS = [
+    (r'^生产数据库配置：端口 \d+', '测试数据(数据库端口)'),
+    (r'^缓存命中率 \d+%$', '测试数据(命中率)'),
+    (r'^测试端口', '测试数据(端口)'),
+    (r'^glassbox verify$', '测试数据(verify)'),
+    (r'^dim probe$', '测试数据(dim)'),
+    (r'^完全相同的内容$', '测试数据(隔离)'),
+    (r'^alpha 端口', '测试数据(隔离A)'),
+    (r'^beta 端口', '测试数据(隔离B)'),
+    (r'^第\s*[nN\d]+\s*[-－]?\s*\d*\s*次\s*测试', '测试数据(编号)'),
+]
+
 # 短回复：无实质内容
 JUNK_ASSISTANT = re.compile(
     r'^(好的|明白|收到|了解|是的|没错|ok|okay|好|嗯|'
@@ -84,13 +97,21 @@ def classify(kind, units, body, score=None):
     units = int(units or 0)
     stripped = body.strip()
 
-    # ① 永不删
-    if kind in NEVER_DELETE_KINDS:
-        return 'knowledge', '核心类型'
+    # ① 人工高分永不删（尊重人的判断，优先级最高）
     if score is not None and score >= KEEP_SCORE_MIN:
         return 'knowledge', f'人工高分({score})'
 
-    # ② 空内容
+    # ② 测试残留（优先于"核心类型"判断）
+    #    测试脚本也会用 config 类型存数据，不能因为类型就保留
+    for pat, name in TEST_RESIDUE_PATTERNS:
+        if re.match(pat, stripped):
+            return 'noise', name
+
+    # ③ 核心类型永不删
+    if kind in NEVER_DELETE_KINDS:
+        return 'knowledge', '核心类型'
+
+    # ③ 空内容
     if not stripped:
         return 'noise', '空内容'
 
@@ -209,6 +230,8 @@ def main():
     ap.add_argument('--preview', action='store_true', help='只预览')
     ap.add_argument('--session', default=None, help='限定会话')
     ap.add_argument('--vacuum', action='store_true', help='清理后 VACUUM')
+    ap.add_argument('--orphan-sessions', action='store_true',
+                    help='清理只有 1-2 条记录的孤立会话（测试残留特征）')
     a = ap.parse_args()
 
     conn = RS.connect()
