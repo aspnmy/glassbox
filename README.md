@@ -89,6 +89,7 @@ glassbox/
 ├── rag_store.py          存储层（SQLite，会话隔离 + TTL）
 ├── rag_search.py         检索层（BM25 + 向量 + RRF）
 ├── embedder.py           向量后端（本地 ONNX / 外部 API）
+├── laya_client.py        laya 决策模型客户端（noul/choice/score）
 ├── core_tools.py         核心工具定义与执行器
 └── test-*.py             测试套件
 ```
@@ -158,6 +159,58 @@ OpenAI 兼容即可，Ollama 可用 `nomic-embed-text`。
 // 自动降级
 {"provider": "auto", "url": "http://host/v1", "model": "bge-m3"}
 ```
+
+### ③-b laya 决策模型
+
+laya 是**类型化决策模型**，不是文本生成。协议与 OpenAI 不同，走 `POST /v1/systemone`。
+
+**三种 question 类型**
+
+| 类型 | 用途 | 输入 | 输出 |
+|---|---|---|---|
+| `noul` | 二分类 | `instructions` | `noul` 概率（>0.5 为 yes）|
+| `choice` | 多选分类 | `instructions` + `criteria` | `choice` 标签 |
+| `score` | 等级打分 | `instructions` + `criteria` 列表 | `score` 索引 |
+
+**自托管部署（Docker）**
+
+```bash
+git clone https://github.com/aspnmy/laya-cpu-docker.git
+cd laya-cpu-docker
+docker compose up -d
+```
+
+- 镜像 `ghcr.io/aspnmy/laya-cpu:0.4.31-165`（权重已烘焙，约 2.3GB）
+- 端口 8000，内存峰值 4-5GB，启动约 240 秒
+- 验证：`curl http://127.0.0.1:8000/health`
+
+**配置项**
+
+| 参数 | 说明 |
+|---|---|
+| `url` | 主节点地址，如 `http://10.168.3.123:58181` |
+| `fallbackUrl` | 备用节点，主节点失败时自动切换 |
+| `sk` | Bearer 密钥，自托管通常不校验 |
+| `timeoutSec` | 超时秒数，实测单次 138-721ms |
+
+**CLI 测试**
+
+```bash
+python laya_client.py --url http://127.0.0.1:8000 --health
+python laya_client.py --noul "帮我改一下 py 项目"
+python laya_client.py --choice "查数据库表结构" --labels "编程,数据库,文档"
+python laya_client.py --score "逆向 APK" --levels "简单,中等,复杂"
+```
+
+**实测延迟**
+
+| 节点 | 中位延迟 | 并发 3 请求 |
+|---|---|---|
+| 10.168.3.123:58181 | **138ms** | 206ms |
+| 10.168.3.165:58181 | 721ms | 3202ms |
+
+两节点结果 100% 一致（确定性推理）。**建议主用快节点，慢节点作故障转移**，
+不做矩阵并行（并行只会等慢节点，反而更慢）。
 
 ### ④ 系统提示词治理
 

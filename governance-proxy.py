@@ -946,6 +946,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/laya/probe':
+            self.handle_laya_probe()
         elif p == '/admin/embedding/probe':
             self.handle_embedding_probe()
         elif p == '/admin/env':
@@ -1308,6 +1310,41 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── laya 节点探测 ──
+    def handle_laya_probe(self):
+        """GET /admin/laya/probe —— 探测 laya 节点健康与延迟。"""
+        try:
+            import laya_client as LC
+            cfg = CFG.load()
+            lay = (cfg.get('governance') or {}).get('laya') or {}
+            url = lay.get('url') or 'http://127.0.0.1:8000'
+            fb = lay.get('fallbackUrl') or None
+            c = LC.LayaClient(url, lay.get('sk') or 'sk-laya',
+                              timeout=int(lay.get('timeoutSec') or 10),
+                              fallbacks=[fb] if fb else None)
+            nodes = c.health()
+            # 用一次真实决策测延迟
+            probe_ok = False
+            probe_ms = 0
+            probe_err = ''
+            if any(n['ok'] for n in nodes):
+                try:
+                    r = c.noul('这是一个测试判断')
+                    probe_ok = True
+                    probe_ms = r.get('ms') or 0
+                except Exception as e:
+                    probe_err = f'{type(e).__name__}: {str(e)[:100]}'
+            self.send_json(200, {
+                'configured': url,
+                'nodes': nodes,
+                'decision': {'ok': probe_ok, 'ms': probe_ms,
+                             'error': probe_err},
+                'ready': probe_ok,
+            })
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
 
     # ── RAG 自动评分（调评分模型）──
     def handle_rag_autoscore(self, raw):
@@ -3311,6 +3348,85 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
         onclick="probeEmb()">探测向量后端</button>
 
+<h2>③-b laya 决策模型 <span class="tag">自托管 CPU 版</span></h2>
+<div class="hint">
+  laya 是类型化决策模型（不是文本生成）：二分类 noul / 多选 choice / 等级 score。
+  适合做门禁判断、业务分类、复杂度评估。协议与 OpenAI 不同，走 <code>POST /v1/systemone</code>。
+</div>
+
+<div class="row">
+  <div>
+    <label for="ly_url">主节点地址 <span class="en">url</span></label>
+    <input id="ly_url" placeholder="http://127.0.0.1:8000">
+    <div class="hint">默认端口 8000，容器内 laya-serve 监听此处</div>
+  </div>
+  <div>
+    <label for="ly_fallback">备用节点 <span class="en">fallbackUrl</span></label>
+    <input id="ly_fallback" placeholder="http://10.168.3.165:58181">
+    <div class="hint">主节点失败时自动切换，可留空</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="ly_sk">访问密钥 <span class="en">sk</span></label>
+    <input id="ly_sk" placeholder="sk-laya（自托管可随意）">
+    <div class="hint">laya-serve 的 Bearer 校验，自托管通常不校验</div>
+  </div>
+  <div>
+    <label for="ly_timeout">超时秒数 <span class="en">timeoutSec</span></label>
+    <input id="ly_timeout" type="number" value="30" min="1">
+    <div class="hint">实测单次 138-721ms，30 秒足够</div>
+  </div>
+</div>
+
+<div id="lyStatus" style="margin-top:10px"></div>
+<div style="display:flex;gap:8px;margin-top:10px">
+  <button type="button" class="env-btn" style="padding:6px 14px"
+          onclick="probeLaya()">探测 laya 节点</button>
+  <button type="button" class="env-btn" style="padding:6px 14px;background:#21262d"
+          onclick="toggleLayaDeploy()">部署说明</button>
+</div>
+
+<div id="layaDeploy" style="display:none;margin-top:12px">
+  <div class="hint" style="border-left:2px solid #30363d;padding-left:12px">
+    <b style="color:#8b949e">自托管部署（Docker）</b><br><br>
+    <b>① 拉取并启动</b>
+    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">git clone https://github.com/aspnmy/laya-cpu-docker.git
+cd laya-cpu-docker
+docker compose up -d</pre>
+
+    <b>② 镜像与资源</b><br>
+    · 镜像：<code>ghcr.io/aspnmy/laya-cpu:0.4.31-165</code>（权重已烘焙，约 2.3GB）<br>
+    · 端口：8000<br>
+    · 内存：峰值 4-5GB，建议限 8GB<br>
+    · 启动：约 240 秒预加载三个 checkpoint<br><br>
+
+    <b>③ 环境变量（compose 里已配好）</b>
+    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">LAYA_DEVICE=cpu
+LAYA_MODELS=english,multilingual,typed-decisions
+LAYA_PRELOAD=1
+LAYA_AUTO_TASK=1
+LAYA_MAX_LOADED=3
+LAYA_THREADS=8
+LAYAHOST=0.0.0.0
+LAYA_PORT=8000
+HF_HUB_OFFLINE=1</pre>
+
+    <b>④ 验证</b>
+    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">curl http://127.0.0.1:8000/health</pre>
+
+    <b>⑤ 命令行测试（本项目自带客户端）</b>
+    <pre style="background:#010409;padding:10px;border-radius:4px;overflow-x:auto;font-size:11px;margin:6px 0">python laya_client.py --url http://127.0.0.1:8000 --health
+python laya_client.py --noul "帮我改一下 py 项目"
+python laya_client.py --choice "查数据库表结构" --labels "编程,数据库,文档"
+python laya_client.py --score "逆向 APK" --levels "简单,中等,复杂"</pre>
+
+    <b style="color:#f0883e">注意</b>：laya 协议非 OpenAI 兼容，
+    不能用「① 评分模型」的位置填。它只做类型化决策，不做文本生成。
+  </div>
+</div>
+
 <h2>④ 系统提示词治理 <span class="badge">省 token + 保前缀缓存</span></h2>
 <div class="hint">客户端注入的 system 提示词实测可达 13 万单位，含大量品牌自述等无效内容。
 替换为固定提示词后，每轮前缀完全一致，工作模型前缀缓存命中率极高。</div>
@@ -4572,6 +4688,61 @@ async function envAction(action){
   }
 }
 
+function toggleLayaDeploy(){
+  var el = $('layaDeploy');
+  if(!el) return;
+  el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+}
+
+async function probeLaya(){
+  var box = $('lyStatus');
+  box.innerHTML = '<div class="hint">探测中…</div>';
+  try{
+    var r = await fetch('/admin/laya/probe');
+    var d = await r.json();
+    if(d.error){
+      box.innerHTML = '<div class="hint" style="color:#f85149">'
+        + (d.error.message || '探测失败') + '</div>';
+      return;
+    }
+    var html = '<div style="font-size:12px;line-height:1.9">';
+    (d.nodes || []).forEach(function(n){
+      var cls = n.ok ? 'badge-ok' : 'badge-no';
+      html += '<span class="badge ' + cls + '">'
+           +  (n.ok ? '\u2713 \u53ef\u7528' : '\u2717 \u4e0d\u53ef\u7528')
+           +  '</span> <code style="font-size:11px">' + n.url + '</code> '
+           +  '<span style="color:#6e7681;font-size:11px">' + n.ms + 'ms</span>';
+      if(n.ok && n.info){
+        var loaded = (n.info.loaded || []).join(', ');
+        if(loaded){
+          html += '<span style="color:#484f58;font-size:10px;margin-left:6px">'
+               +  loaded + '</span>';
+        }
+      }
+      if(n.error){
+        html += '<div style="color:#f0883e;font-size:11px">'
+             +  String(n.error).replace(/</g,'&lt;') + '</div>';
+      }
+      html += '<br>';
+    });
+    if(d.decision){
+      if(d.decision.ok){
+        html += '<div style="color:#3fb950;margin-top:6px">'
+             +  '\u2713 \u51b3\u7b56\u6d4b\u8bd5\u901a\u8fc7\uff0c'
+             +  '\u5ef6\u8fdf ' + d.decision.ms + 'ms</div>';
+      } else if(d.decision.error){
+        html += '<div style="color:#f0883e;font-size:11px;margin-top:6px">'
+             +  String(d.decision.error).replace(/</g,'&lt;') + '</div>';
+      }
+    }
+    html += '</div>';
+    box.innerHTML = html;
+  }catch(e){
+    box.innerHTML = '<div class="hint" style="color:#f85149">'
+      + e.message + '</div>';
+  }
+}
+
 function toggleEmb(){
   const p = $('e_provider').value;
   const needRemote = (p === 'remote' || p === 'auto');
@@ -4660,6 +4831,12 @@ async function load(){
   $('w_url').value=wk.url||''; $('w_sk').value=wk.sk||'';
   $('w_model').value=wk.model||'';
 
+  const ly = (c.governance || {}).laya || {};
+  if($('ly_url')) $('ly_url').value = ly.url || '';
+  if($('ly_fallback')) $('ly_fallback').value = ly.fallbackUrl || '';
+  if($('ly_sk')) $('ly_sk').value = ly.sk || '';
+  if($('ly_timeout')) $('ly_timeout').value = ly.timeoutSec || 30;
+
   const em = c.embedding || {};
   $('e_provider').value = em.provider || 'local';
   $('e_dim').value = em.dim || 1024;
@@ -4721,6 +4898,11 @@ async function save(){
       historyTokenThreshold:+$('g_hthr').value,
       recentKeep:+$('g_hkeep').value,
       historyModeByBiz:biz,
+      laya:{enabled:true,
+            url:($('ly_url')||{}).value || '',
+            fallbackUrl:($('ly_fallback')||{}).value || '',
+            sk:($('ly_sk')||{}).value || '',
+            timeoutSec:+((($('ly_timeout')||{}).value)||30)},
       preset:$('g_preset').value,
       toolsMode:$('g_tools').value,
       promptMode:$('g_prompt').value,

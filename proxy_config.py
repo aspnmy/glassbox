@@ -89,6 +89,14 @@ DEFAULTS = {
         'minKeepTools': 3,
         # 会话历史少于此条数时不注入 rag 工具（避免模型空转）
         'ragMinRecords': 3,
+        # ── laya 决策模型（自托管 CPU，协议非 OpenAI）──
+        'laya': {
+            'enabled': False,
+            'url': 'http://127.0.0.1:8000',
+            'fallbackUrl': '',
+            'sk': 'sk-laya',
+            'timeoutSec': 30,
+        },
         'maxUserChars': 12000,
         'maxToolDesc': 180,
         'audit': True,
