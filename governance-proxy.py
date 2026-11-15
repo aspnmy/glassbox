@@ -973,6 +973,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/admin/rag/score':
             self.handle_rag_score(raw)
             return
+        if p == '/admin/rag/consolidate':
+            self.handle_rag_consolidate(raw)
+            return
         if p == '/admin/cost/clear':
             self.handle_cost_clear()
             return
@@ -1292,6 +1295,86 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── RAG 整理（面板按钮触发）──
+    def handle_rag_consolidate(self, raw):
+        """POST /admin/rag/consolidate
+
+        body: {session?, mode?: 'rule'|'llm', dry?: bool}
+          session 省略时整理全部会话
+          mode 默认 rule（规则提炼，快）
+        """
+        try:
+            prm = json.loads(raw.decode('utf-8')) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prm = {}
+
+        mode = prm.get('mode') or 'rule'
+        dry = bool(prm.get('dry'))
+        sid = prm.get('session') or None
+
+        try:
+            import rag_consolidate as RC
+        except ImportError as e:
+            self.send_json(500, {'error': {
+                'message': f'无法加载整理模块: {e}'}})
+            return
+
+        conn = RS.connect()
+        try:
+            sids = [sid] if sid else [
+                r[0] for r in RS.list_sessions(conn)]
+            if not sids:
+                self.send_json(200, {
+                    'ok': True, 'results': [],
+                    'message': '没有可整理的会话'})
+                return
+
+            results = []
+            t0 = time.time()
+            for s in sids:
+                try:
+                    st = RC.consolidate(
+                        conn, s,
+                        use_llm=(mode == 'llm'),
+                        dry=dry)
+                    if 'error' in st:
+                        results.append({'session': s, 'error': st['error']})
+                        continue
+                    results.append({
+                        'session': s,
+                        'origRecords': st['origRecords'],
+                        'origUnits': st['origUnits'],
+                        'deduped': st['deduped'],
+                        'keptRecords': st['keptRecords'],
+                        'groups': st['groups'],
+                        'groupUnits': st['groupUnits'],
+                        'topics': len(st['topics']),
+                        'topicUnits': st['topicUnits'],
+                        'ratioGroup': st['ratioGroup'],
+                        'ratioTopic': st['ratioTopic'],
+                        'method': st['method'],
+                    })
+                    log(f'整理 {s[:12]}: {st["groups"]} 组 / '
+                        f'{len(st["topics"])} 主题，压缩 {st["ratioTopic"]}x')
+                except Exception as e:
+                    results.append({'session': s,
+                                    'error': f'{type(e).__name__}: {e}'})
+
+            elapsed = round(time.time() - t0, 1)
+            self.send_json(200, {
+                'ok': True,
+                'mode': mode,
+                'dry': dry,
+                'elapsed': elapsed,
+                'results': results,
+                'message': f'整理完成：{len(results)} 个会话，耗时 {elapsed}s',
+            })
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'整理失败: {type(e).__name__}: {e}'}})
+        finally:
+            conn.close()
 
     # ── RAG 数据浏览与人工打分 ──
     def handle_rag_records(self):
@@ -2597,6 +2680,18 @@ button:hover{background:#2ea043}
 .score-btn.clear{background:#21262d}
 .score-cur{font-size:12px;color:#3fb950;font-family:ui-monospace;
   margin-left:6px;min-width:50px}
+#consolBar{background:#0d1117;border:1px solid #30363d;border-radius:6px;
+  padding:14px;margin:12px 0}
+#consolBar .row2{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+#consolBar .row2>div{flex:1;min-width:140px}
+#consolBar label{margin:0 0 4px;font-size:11px}
+#consolBar select{padding:6px 8px;font-size:12px;margin:0}
+#clStatus{margin-top:10px;font-size:12px;display:none}
+#clStatus.show{display:block}
+#clStatus .line{padding:3px 0;color:#8b949e;font-family:ui-monospace,monospace;
+  font-size:11px}
+#clStatus .ok{color:#3fb950}
+#clStatus .err{color:#f85149}
 .topic-card{background:#0d1117;border:1px solid #30363d;border-radius:6px;
   padding:14px;margin:10px 0}
 .topic-card h4{margin:0 0 8px;font-size:13px;color:#58a6ff;
@@ -3012,6 +3107,31 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <div id="ragPager" style="text-align:center;margin:14px 0"></div>
 
 <h2>整理结果 <span class="tag">分组摘要与主题方法论</span></h2>
+<div class="hint">整理 = 把原始记录按业务主题分组、去重、提炼成摘要与方法论。
+不是简单压缩：原始记录完整保留，摘要与方法论作为上层沉淀。</div>
+
+<div id="consolBar">
+  <div class="row2">
+    <div>
+      <label>提炼方式 <span class="en">mode</span></label>
+      <select id="clMode">
+        <option value="rule">规则提炼 —— 快速（几秒），罗列要点</option>
+        <option value="llm">模型提炼 —— 较慢（数分钟/百组），归纳结论</option>
+      </select>
+    </div>
+    <div>
+      <label>范围 <span class="en">scope</span></label>
+      <select id="clScope">
+        <option value="">全部会话</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:flex-end">
+      <button class="env-btn" id="clBtn" onclick="runConsolidate()">开始整理</button>
+    </div>
+  </div>
+  <div id="clStatus"></div>
+</div>
+
 <div id="ragTopics"><div class="hint">加载中…</div></div>
 </div>
 
@@ -3079,6 +3199,19 @@ function renderRagSessionOptions(sessions){
   });
   if(cur) sel.value = cur;
   sel.dataset.filled = '1';
+
+  // 同步填充整理范围下拉
+  const cl = $('clScope');
+  if(cl && cl.dataset.filled !== '1'){
+    cl.innerHTML = '<option value="">全部会话</option>';
+    sessions.forEach(x => {
+      const o = document.createElement('option');
+      o.value = x.id;
+      o.textContent = shortSid(x.id) + ' (' + (x.records||0) + '条)';
+      cl.appendChild(o);
+    });
+    cl.dataset.filled = '1';
+  }
 }
 
 function renderRagStats(st){
