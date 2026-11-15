@@ -1,0 +1,1568 @@
+function $(id){return document.getElementById(id)}
+// ══ RAG 数据浏览与打分 ══
+let RAG_OFFSET = 0;
+const RAG_LIMIT = 30;
+
+async function loadRag(offset){
+  if(offset !== undefined) RAG_OFFSET = offset;
+
+  const sid = $('rfSession') ? $('rfSession').value : '';
+  const kind = $('rfKind') ? $('rfKind').value : '';
+  const scored = $('rfScored') ? $('rfScored').value : '';
+  const order = $('rfOrder') ? $('rfOrder').value : 'seq';
+  const q = $('rfQ') ? $('rfQ').value.trim() : '';
+
+  const p = new URLSearchParams();
+  if(sid) p.set('session', sid);
+  if(kind) p.set('kind', kind);
+  if(scored === '1') p.set('scored', '1');
+  if(scored === '0') p.set('scored', '0');
+  if(q) p.set('q', q);
+  p.set('order', order);
+  p.set('limit', RAG_LIMIT);
+  p.set('offset', RAG_OFFSET);
+
+  try{
+    const r = await fetch('/admin/rag/records?' + p.toString());
+    const d = await r.json();
+    renderRagStats(d.stats);
+    renderRagSessionOptions(d.sessions || []);
+    renderRagList(d);
+  }catch(e){
+    $('ragList').innerHTML = '<div class="hint" style="color:#f85149">'
+      + '加载失败: ' + e.message + '</div>';
+  }
+}
+
+function renderRagSessionOptions(sessions){
+  const sel = $('rfSession');
+  if(!sel || sel.dataset.filled === '1') return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">全部会话</option>';
+  sessions.forEach(x => {
+    const sid = x.id || '';
+    const short = sid.replace(/^session-/, '').slice(0, 12);
+    const o = document.createElement('option');
+    o.value = sid;
+    o.textContent = short + ' (' + (x.records||0) + '条)';
+    sel.appendChild(o);
+  });
+  if(cur) sel.value = cur;
+  sel.dataset.filled = '1';
+
+  // 同步填充整理范围下拉
+  const cl = $('clScope');
+  if(cl && cl.dataset.filled !== '1'){
+    cl.innerHTML = '<option value="">全部会话</option>';
+    sessions.forEach(x => {
+      const o = document.createElement('option');
+      o.value = x.id;
+      o.textContent = shortSid(x.id) + ' (' + (x.records||0) + '条)';
+      cl.appendChild(o);
+    });
+    cl.dataset.filled = '1';
+  }
+}
+
+function renderRagStats(st){
+  if(!st) return;
+  const dist = st.dist || {};
+  let dh = '';
+  Object.entries(dist).forEach(([k,v]) => {
+    dh += '<span style="color:#8b949e;font-size:10px;margin-right:8px">'
+       +  k + ':' + v + '</span>';
+  });
+
+  $('ragStats').innerHTML =
+    '<div class="s"><div class="k">总记录</div><div class="v">'
+      + fmtNum(st.total) + '</div></div>'
+  + '<div class="s"><div class="k">已评分</div><div class="v" '
+      + 'style="color:#3fb950">' + fmtNum(st.scored) + '</div></div>'
+  + '<div class="s"><div class="k">未评分</div><div class="v" '
+      + 'style="color:#f0883e">' + fmtNum(st.unscored) + '</div></div>'
+  + '<div class="s"><div class="k">进度</div><div class="v">'
+      + st.progress + '<span style="font-size:11px">%</span></div></div>'
+  + '<div class="s"><div class="k">平均分</div><div class="v">'
+      + (st.avgScore !== null ? st.avgScore : '-') + '</div></div>';
+}
+
+function renderRagList(d){
+  // 注：改为事件委托后不再需要引号拼接变量
+  const box = $('ragList');
+  const items = d.items || [];
+
+  if(!items.length){
+    box.innerHTML = '<div class="hint" style="padding:14px;'
+      + 'border:1px dashed #30363d;border-radius:6px">没有匹配的记录</div>';
+    $('ragPager').innerHTML = '';
+    return;
+  }
+
+  let html = '';
+  items.forEach((it, i) => {
+    const sc = it.score;
+    const cls = sc === null || sc === undefined ? ''
+              : (sc >= 70 ? ' hi' : ' scored');
+    const sid = it.session || '';
+    const h = it.hash || '';
+
+    html += '<div class="rec' + cls + '">';
+    html += '<div class="rec-head">';
+    html += '<span class="rec-kind">' + (it.kind||'?') + '</span>';
+    html += '<span>seq=' + (it.seq ?? '-') + '</span>';
+    html += '<span>' + fmtNum(it.units) + ' 单位</span>';
+    html += '<span style="font-family:ui-monospace;color:#484f58">'
+         +  h + '</span>';
+    html += '</div>';
+
+    // 摘要
+    html += '<div class="rec-sum">'
+         +  (it.summary || '(无摘要)').replace(/</g,'&lt;') + '</div>';
+
+    // 评分按钮
+    html += '<div class="rec-btns">';
+    html += '<span style="font-size:11px;color:#6e7681;margin-right:4px">'
+         +  '人工评分</span>';
+    // 用 data-* 携带参数，事件靠委托（避免引号拼接地狱）
+    const dattr = ' data-sid="' + esc(sid) + '" data-hash="' + esc(h) + '"';
+    [100, 80, 60, 40, 20, 0].forEach(v => {
+      const on = (sc === v) ? ' on' : '';
+      html += '<button class="score-btn' + on + '" data-score="' + v + '"'
+           +  dattr + '>' + v + '</button>';
+    });
+    if(sc !== null && sc !== undefined){
+      html += '<button class="score-btn clear" data-score="null"'
+           +  dattr + '>清除</button>';
+      html += '<span class="score-cur">当前 ' + sc + '</span>';
+    }
+    // 查看原文
+    html += '<button class="score-btn view-body" style="margin-left:auto"'
+         +  dattr + '>看原文</button>';
+    html += '</div>';
+    html += '</div>';
+  });
+
+  box.innerHTML = html;
+
+  // 分页
+  const total = d.total || 0;
+  const cur = RAG_OFFSET;
+  let pg = '<span style="font-size:12px;color:#6e7681">共 '
+         + fmtNum(total) + ' 条　';
+  if(cur > 0){
+    pg += '<button class="score-btn" onclick="loadRag('
+        + Math.max(0, cur - RAG_LIMIT) + ')">← 上一页</button> ';
+  }
+  if(cur + RAG_LIMIT < total){
+    pg += '<button class="score-btn" onclick="loadRag('
+        + (cur + RAG_LIMIT) + ')">下一页 →</button>';
+  }
+  pg += '</span>';
+  $('ragPager').innerHTML = pg;
+}
+
+function esc(s){
+  // 只转义会破坏 HTML 属性的字符；按钮参数走 data-* 属性，无需引号转义
+  return String(s||'').split('&').join('&amp;')
+                    .split('"').join('&quot;')
+                    .split('<').join('&lt;').split('>').join('&gt;');
+}
+
+
+// 事件委托：列表内所有含 data-hash 的按钮
+document.addEventListener('click', function(ev){
+  const btn = ev.target.closest('button[data-hash]');
+  if(!btn) return;
+
+  const sid = btn.getAttribute('data-sid') || '';
+  const hash = btn.getAttribute('data-hash') || '';
+
+  // 看原文
+  if(btn.classList.contains('view-body')){
+    ev.preventDefault();
+    viewBody(sid, hash);
+    return;
+  }
+
+  // 评分
+  const sv = btn.getAttribute('data-score');
+  if(sv === null) return;
+  ev.preventDefault();
+  const score = (sv === 'null') ? null : parseInt(sv, 10);
+  scoreRec(sid, hash, score);
+});
+
+async function scoreRec(session, hash, score){
+  if(!session || !hash){
+    console.warn('scoreRec 参数缺失', {session, hash, score});
+    return;
+  }
+  try{
+    const r = await fetch('/admin/rag/score', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({session: session, hash: hash, score: score})
+    });
+    if(!r.ok){
+      const txt = await r.text();
+      console.warn('评分接口返回', r.status, txt.slice(0, 200));
+      return;
+    }
+    const d = await r.json();
+    if(d.ok){
+      renderRagStats(d.stats);
+      loadRag(RAG_OFFSET);   // 保持当前页，不跳回第一页
+    }
+  }catch(e){
+    console.warn('评分请求失败', e.message);
+  }
+}
+
+async function viewBody(session, hash){
+  try{
+    const p = new URLSearchParams({session, hash});
+    const r = await fetch('/admin/rag/body?' + p.toString());
+    const d = await r.json();
+    if(d.error){ alert(d.error.message || '读取失败'); return; }
+
+    const html = '<div style="font-size:12px;color:#6e7681;margin-bottom:8px">'
+      + d.kind + ' · seq=' + d.seq + ' · ' + fmtNum(d.units) + ' 单位'
+      + (d.truncated ? '（已截断）' : '') + '</div>'
+      + '<div class="prompt-box" style="max-height:420px">'
+      + (d.body||'').replace(/</g,'&lt;') + '</div>';
+
+    const w = window.open('', '_blank', 'width=800,height=600');
+    w.document.write('<html><head><meta charset="utf-8">'
+      + '<title>'+hash+'</title><style>body{background:#0d1117;color:#c9d1d9;'
+      + 'font-family:system-ui;padding:16px}.prompt-box{background:#010409;'
+      + 'border:1px solid #21262d;border-radius:4px;padding:12px;'
+      + 'font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;'
+      + 'overflow-y:auto}</style></head><body>' + html + '</body></html>');
+    w.document.close();
+  }catch(e){ alert('读取失败: ' + e.message); }
+}
+
+function shortSid(s){
+  return String(s||'').replace(/^session-/, '').replace(/^fp-/, '').slice(0, 14);
+}
+
+// ══ 整理 ══
+async function runConsolidate(){
+  const btn = $('clBtn');
+  const st = $('clStatus');
+  const mode = $('clMode').value;
+  const scope = $('clScope').value;
+
+  btn.disabled = true;
+  btn.textContent = '整理中…';
+  st.className = 'show';
+  st.innerHTML = '<div class="line">正在整理，'
+    + (mode === 'llm' ? '模型提炼较慢，请耐心等待…' : '规则提炼，几秒即可…')
+    + '</div>';
+
+  const body = {mode};
+  if(scope) body.session = scope;
+
+  const t0 = Date.now();
+  try{
+    const r = await fetch('/admin/rag/consolidate', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    const el = ((Date.now()-t0)/1000).toFixed(1);
+
+    if(!d.ok){
+      st.innerHTML = '<div class="line err">失败：'
+        + ((d.error && d.error.message) || JSON.stringify(d.error)) + '</div>';
+      return;
+    }
+
+    let html = '<div class="line ok">✓ 完成，耗时 ' + el + 's</div>';
+    (d.results||[]).forEach(x => {
+      if(x.error){
+        html += '<div class="line err">  ' + shortSid(x.session)
+             + ' 失败: ' + x.error + '</div>';
+      } else {
+        html += '<div class="line">  ' + shortSid(x.session)
+             + '  ' + fmtNum(x.origRecords) + '条 → '
+             + x.groups + '组 → ' + x.topics + '主题'
+             + '  压缩 ' + x.ratioGroup + 'x / ' + x.ratioTopic + 'x'
+             + '  (' + (x.method === 'llm' ? '模型' : '规则') + ')</div>';
+      }
+    });
+    st.innerHTML = html;
+
+    loadRagTopics();
+    loadRag(0);
+  }catch(e){
+    st.innerHTML = '<div class="line err">请求失败: ' + e.message + '</div>';
+  }finally{
+    btn.disabled = false;
+    btn.textContent = '开始整理';
+  }
+}
+
+// ══ 清理 ══
+// ══ 自动评分 ══
+async function runAutoScore(preview){
+  const st = $('asStatus');
+  const limit = parseInt($('asLimit').value, 10) || 0;
+  const rescore = $('asRescore').value === '1';
+  const scope = $('rfSession') ? $('rfSession').value : '';
+
+  if(!preview){
+    const n = limit === 0 ? '全部未评分记录' : ('前 ' + limit + ' 条');
+    let msg = '将调用评分模型给「' + n + '」打分。';
+    if(rescore) msg += ' 注意：会覆盖现有分数（含人工评分）。';
+    msg += ' 评分越多耗时越久（约 8 条/批）。继续？';
+    if(!confirm(msg)) return;
+  }
+
+  st.className = 'show';
+  st.innerHTML = '<div class="line">' + (preview ? '预览评分中…' : '正在评分，请稍候…')
+    + '</div>';
+
+  const body = {preview: preview, limit: limit, rescore: rescore};
+  if(scope) body.session = scope;
+
+  const t0 = Date.now();
+  try{
+    const r = await fetch('/admin/rag/autoscore', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    const el = ((Date.now()-t0)/1000).toFixed(1);
+
+    if(!d.ok){
+      st.innerHTML = '<div class="line err">失败：'
+        + ((d.error && d.error.message) || JSON.stringify(d.error)) + '</div>';
+      return;
+    }
+
+    const res = d.result || {};
+    let html = '<div class="line ok">✓ ' + (d.message || '完成') + '</div>';
+    html += '<div class="line">  总数 ' + (res.total || 0)
+         +  '  已评 ' + (res.scored || 0)
+         +  '  跳过 ' + (res.skipped || 0);
+    if(res.failed) html += '  失败批 ' + res.failed;
+    html += '</div>';
+    if(res.batches){
+      html += '<div class="line">  分 ' + res.batches + ' 批，每批 '
+           +  (res.batchSize || 8) + ' 条，并发 ' + (res.concurrency || 4)
+           +  '</div>';
+    }
+    if(d.preview){
+      html += '<div class="line" style="color:#d29922">（预览模式，未写入数据库）</div>';
+    }
+    st.innerHTML = html;
+
+    if(!d.preview){ setTimeout(function(){ loadRag(0); }, 400); }
+  }catch(e){
+    st.innerHTML = '<div class="line err">请求失败: ' + e.message + '</div>';
+  }
+}
+
+
+async function runClean(preview){
+  const st = $('clnStatus');
+  const level = $('clnLevel').value;
+  const score = $('clnScore').value;
+
+  if(!preview){
+    const msg = [
+      '将删除不符合「知识」标准的记录。',
+      '',
+      '清理档位：' + level,
+      (score !== '' ? '同时清理评分 ≤' + score + ' 的记录' : ''),
+      '',
+      '删除后不可恢复，确定继续？'
+    ].filter(function(x){ return x !== ''; }).join('\n');
+    if(!confirm(msg)) return;
+  }
+
+  st.className = 'show';
+  st.innerHTML = '<div class="line">' + (preview ? '正在预览…' : '正在清理…')
+    + '</div>';
+
+  const body = {level: level, preview: preview};
+  if(score !== '') body.byScore = parseInt(score);
+  if(!preview) body.vacuum = true;
+
+  try{
+    const r = await fetch('/admin/rag/clean', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+
+    if(!d.ok){
+      st.innerHTML = '<div class="line err">失败：'
+        + ((d.error && d.error.message) || JSON.stringify(d.error)) + '</div>';
+      return;
+    }
+
+    let html = '';
+    if(d.preview){
+      html += '<div class="line warn">预览：' + d.message + '</div>';
+      Object.keys(d.byReason || {}).forEach(k => {
+        html += '<div class="line">  ' + k + ': ' + d.byReason[k] + ' 条</div>';
+      });
+      if(d.samples && d.samples.length){
+        html += '<div class="line" style="margin-top:6px">样本：</div>';
+        d.samples.slice(0, 10).forEach(s => {
+          const pv = String(s.preview || '').replace(/</g, '&lt;').slice(0, 40);
+          html += '<div class="line">  [' + s.cat + '] '
+               +  s.units + '字 ' + s.reason + '  ' + pv + '</div>';
+        });
+      }
+    } else {
+      html += '<div class="line ok">✓ ' + d.message + '</div>';
+      Object.keys(d.byReason || {}).forEach(k => {
+        html += '<div class="line">  ' + k + ': ' + d.byReason[k] + ' 条</div>';
+      });
+      if(d.left){
+        html += '<div class="line">  剩余 ' + fmtNum(d.left.records)
+             +  ' 条 / ' + fmtNum(d.left.units) + ' 单位</div>';
+      }
+      setTimeout(function(){ loadRag(0); loadRagTopics(); }, 600);
+    }
+    st.innerHTML = html;
+  }catch(e){
+    st.innerHTML = '<div class="line err">请求失败: ' + e.message + '</div>';
+  }
+}
+
+async function loadRagTopics(){
+  const sid = $('rfSession') ? $('rfSession').value : '';
+  const p = new URLSearchParams();
+  if(sid) p.set('session', sid);
+
+  try{
+    const r = await fetch('/admin/rag/topics?' + p.toString());
+    const d = await r.json();
+    const box = $('ragTopics');
+    const topics = d.topics || [];
+
+    if(!topics.length){
+      box.innerHTML = '<div class="hint" style="padding:14px;'
+        + 'border:1px dashed #30363d;border-radius:6px">'
+        + '还没有整理结果。运行 <code>python rag_consolidate.py --session ...</code>'
+        + ' 生成分组摘要与主题方法论。</div>';
+      return;
+    }
+
+    let html = '';
+    topics.forEach(t => {
+      html += '<div class="topic-card">';
+      html += '<h4>' + t.biz
+           +  '<span class="meta">' + t.groups + ' 组 · '
+           +  fmtNum(t.unitsBefore) + ' → ' + fmtNum(t.unitsAfter)
+           +  ' 单位 (' + t.ratio + 'x)</span></h4>';
+      if(t.keywords && t.keywords.length){
+        html += '<div style="font-size:11px;color:#6e7681;margin-bottom:6px">'
+             +  t.keywords.map(k=>'#'+k).join(' ') + '</div>';
+      }
+      html += '<div class="meth">'
+           +  (t.methodology||'').replace(/</g,'&lt;') + '</div>';
+      html += '</div>';
+    });
+    box.innerHTML = html;
+  }catch(e){
+    $('ragTopics').innerHTML = '<div class="hint" style="color:#f85149">'
+      + '加载失败: ' + e.message + '</div>';
+  }
+}
+
+// ── Tab 切换 ──
+function switchTab(name){
+  document.querySelectorAll('.tab-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === name);
+  });
+  document.querySelectorAll('.tab-pane').forEach(p => {
+    p.classList.remove('active');
+  });
+  const pane = $('pane' + name.charAt(0).toUpperCase() + name.slice(1));
+  if(pane) pane.classList.add('active');
+
+  // 切到成本页时刷新数据
+  if(name === 'cost') loadCost();
+  // 切到 RAG 页时加载记录与整理结果
+  if(name === 'rag'){ loadRag(0); loadRagTopics(); }
+  try{ localStorage.setItem('glassbox-tab', name); }catch(e){}
+}
+
+// ── 成本对比 ──
+async function loadCost(){
+  try{
+    const r = await fetch('/admin/cost?limit=300');
+    const d = await r.json();
+    renderCost(d);
+  }catch(e){
+    $('costSection').innerHTML =
+      '<div class="hint" style="color:#f85149">读取成本数据失败: '
+      + e.message + '</div>';
+  }
+}
+
+function fmtNum(n){
+  if(n === undefined || n === null) return '-';
+  return Number(n).toLocaleString('en-US');
+}
+
+function pctClass(p){
+  if(p >= 60) return 'pct-good';
+  if(p >= 30) return 'pct-mid';
+  return 'pct-bad';
+}
+
+function miniBars(before, after){
+  // 用 20 格表示：红=治理后占比，绿=节省占比
+  const total = 20;
+  const keep = before > 0 ? Math.max(0, Math.round(after / before * total)) : 0;
+  const saved = total - keep;
+  let h = '<span class="mini-bars">';
+  // 红色表示仍需发送的部分
+  for(let i=0;i<keep;i++) h += '<span style="background:#f85149"></span>';
+  // 绿色表示被治理掉的部分
+  for(let i=0;i<saved;i++) h += '<span style="background:#3fb950"></span>';
+  return h + '</span>';
+}
+
+function renderCost(d){
+  const box = $('costSection');
+
+  // 更新 tab 上的请求数徽章
+  const badge = $('costCnt');
+  if(badge){
+    const n = (d.total && d.total.requests) || 0;
+    if(n > 0){
+      badge.textContent = n;
+      badge.style.display = 'inline-block';
+    } else {
+      badge.style.display = 'none';
+    }
+  }
+
+  if(d.empty){
+    box.innerHTML = '<div class="hint" style="padding:14px;'
+      + 'border:1px dashed #30363d;border-radius:6px">'
+      + d.note + '</div>';
+    return;
+  }
+
+  const t = d.total;
+  let html = '';
+
+  // ── KPI 卡片 ──
+  html += '<div class="cost-kpi">';
+  html += '<div class="cost-card"><div class="k">请求数</div>'
+       +  '<div class="v">'+fmtNum(t.requests)+'</div></div>';
+  html += '<div class="cost-card"><div class="k">治理前 token</div>'
+       +  '<div class="v">'+fmtNum(t.tokBefore)+'</div></div>';
+  html += '<div class="cost-card good"><div class="k">治理后 token</div>'
+       +  '<div class="v">'+fmtNum(t.tokAfter)+'</div></div>';
+  html += '<div class="cost-card good"><div class="k">同口径节省</div>'
+       +  '<div class="v">'+t.pct+'<span class="u">%</span></div></div>';
+  html += '</div>';
+  html += '<div class="hint" style="margin-top:-4px">'
+       +  '同口径 = 只对比客户端原有内容（系统提示词 + 工具 + 历史）。'
+       +  '代理注入的 <code>rag_*</code> 核心工具属于新增能力，单独列出不计入节省。</div>';
+
+  // 内部请求提示
+  if(d.internal && d.internal.requests > 0){
+    html += '<div class="hint" style="margin-top:6px;padding:8px 10px;'
+         +  'background:#1a1500;border-left:2px solid #d29922;border-radius:4px">'
+         +  '<b style="color:#d29922">已排除 '
+         +  d.internal.requests + ' 次客户端内部请求</b>'
+         +  '（会话标题生成等，' + fmtNum(d.internal.before) + ' → '
+         +  fmtNum(d.internal.after) + ' 单位）。'
+         +  '这些不是真实用户任务，不参与业务治理统计。</div>';
+  }
+
+  // ── 总节省条 ──
+  const keepPct = t.before > 0 ? (t.after / t.before * 100) : 0;
+  html += '<div class="bar-row">';
+  html += '<div class="bar-label"><span>治理前 '+fmtNum(t.before)
+       +  ' 单位</span><span>治理后 '+fmtNum(t.after)+' 单位</span></div>';
+  html += '<div class="bar-track">';
+  html += '<div class="bar-after" style="width:'+keepPct+'%"></div>';
+  html += '<div class="bar-saved" style="width:'+(100-keepPct)+'%"></div>';
+  html += '</div></div>';
+
+  // ── 按主题表 ──
+  html += '<h3 style="font-size:13px;color:#8b949e;margin:18px 0 8px">'
+       +  '按业务主题</h3>';
+  html += '<table class="cost-tbl"><thead><tr>'
+       +  '<th>主题</th><th>次数</th><th style="text-align:right">治理前</th>'
+       +  '<th style="text-align:right">治理后</th>'
+       +  '<th style="text-align:right">节省</th><th>比例</th>'
+       +  '<th>组成（系统/工具/历史）</th></tr></thead><tbody>';
+
+  (d.byBiz||[]).forEach(b => {
+    const c = b.consists || {};
+    const sys = c.system || {}, tl = c.tools || {}, hs = c.history || {};
+    const parts = [];
+    if(sys.before) parts.push('系统 '+fmtNum(sys.after)+'/'+fmtNum(sys.before));
+    if(tl.before){
+      let t = '工具 '+fmtNum(tl.after)+'/'+fmtNum(tl.before);
+      if(tl.coreAdded) t += ' <span style="color:#f0883e">+核心'
+        + fmtNum(tl.coreAdded) + '</span>';
+      parts.push(t);
+    }
+    if(hs.before) parts.push('历史 '+fmtNum(hs.after)+'/'+fmtNum(hs.before));
+
+    html += '<tr>';
+    html += '<td>'+b.biz+'</td>';
+    html += '<td class="num">'+b.requests+'</td>';
+    html += '<td class="num">'+fmtNum(b.tokBefore)+'</td>';
+    html += '<td class="num">'+fmtNum(b.tokAfter)+'</td>';
+    html += '<td class="num '+pctClass(b.savedPct)+'">'+b.savedPct+'%</td>';
+    html += '<td>'+miniBars(b.before, b.after)+'</td>';
+    html += '<td style="font-size:10px;color:#6e7681">'
+         +  parts.join(' · ') + '</td>';
+    html += '</tr>';
+  });
+  html += '</tbody></table>';
+
+  // ── 明细 ──
+  html += '<h3 style="font-size:13px;color:#8b949e;margin:18px 0 8px">'
+       +  '最近请求明细 <span style="font-size:11px;color:#484f58">'
+       +  '（点击展开看实际提示词）</span></h3>';
+
+  (d.items||[]).slice(0, 40).forEach((it, i) => {
+    const c = it.consists || {};
+    const sys = c.system || {}, tl = c.tools || {}, hs = c.history || {};
+    const when = it.at ? new Date(it.at).toLocaleTimeString('zh-CN') : '';
+
+    html += '<details class="cost-item">';
+    html += '<summary>';
+    html += '<span style="color:#6e7681;min-width:60px;font-size:11px">'
+         +  when + '</span>';
+    html += '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;'
+         +  'white-space:nowrap">' + (it.task || '(无任务文本)') + '</span>';
+    if(it.isInternal){
+      html += '<span class="tag-mode" style="background:#9e6a0333;'
+           +  'color:#d29922">内部请求</span>';
+    } else {
+      html += '<span class="tag-mode">' + it.biz + '</span>';
+    }
+    html += '<span style="font-family:ui-monospace;font-size:11px">';
+    html += fmtNum(it.tokBefore) + ' <span class="arrow">→</span> '
+         +  fmtNum(it.tokAfter) + ' token</span>';
+    html += '<span class="'+pctClass(it.savedPct)+'" style="font-size:11px;'
+         +  'min-width:46px;text-align:right">-' + it.savedPct + '%</span>';
+    html += '</summary>';
+
+    html += '<div class="cost-body">';
+
+    // 组成明细
+    html += '<div class="row2"><div class="k2">系统提示词</div><div>'
+         +  fmtNum(sys.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(sys.after) + ' 单位 '
+         +  '<span class="tag-mode">'+(sys.mode||'keep')+'</span></div></div>';
+    html += '<div class="row2"><div class="k2">客户端工具</div><div>'
+         +  fmtNum(tl.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(tl.after) + ' 单位'
+         +  (tl.countBefore !== undefined && tl.countBefore !== null
+             ? '（'+tl.countBefore+' → '+(tl.countAfter??'-')+' 个）' : '')
+         +  '</div></div>';
+    if(tl.coreAdded){
+      html += '<div class="row2"><div class="k2">核心工具新增</div><div>'
+           +  '<span style="color:#f0883e">+'+fmtNum(tl.coreAdded)+' 单位'
+           +  (tl.coreCount ? '（'+tl.coreCount+' 个 rag_* 工具）' : '')
+           +  '</span> <span style="color:#6e7681;font-size:11px">'
+           +  '换取历史检索能力，非退化</span></div></div>';
+    }
+    html += '<div class="row2"><div class="k2">历史消息</div><div>'
+         +  fmtNum(hs.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(hs.after) + ' 单位 '
+         +  '<span class="tag-mode">'+(hs.mode||'full')+'</span>'
+         +  (hs.quantified ? '（量化 '+hs.quantified+' 条）' : '')
+         +  '</div></div>';
+    html += '<div class="row2"><div class="k2">同口径节省</div><div><b>'
+         +  fmtNum(it.before) + ' <span class="arrow">→</span> '
+         +  fmtNum(it.after) + ' 单位</b>（≈'+fmtNum(it.tokAfter)
+         +  ' token）</div></div>';
+    if(it.submit){
+      html += '<div class="row2"><div class="k2">实际提交</div><div>'
+           +  fmtNum(it.submit) + ' 单位（≈'+fmtNum(Math.round(it.submit/1.8))
+           +  ' token）<span style="color:#6e7681;font-size:11px">'
+           +  ' 含核心工具</span></div></div>';
+    }
+    html += '<div class="row2"><div class="k2">模型</div><div>'
+         +  (it.model||'-') + '</div></div>';
+    if(it.session){
+      html += '<div class="row2"><div class="k2">会话</div><div style="'
+           +  'font-family:ui-monospace;font-size:11px;color:#6e7681">'
+           +  it.session + '</div></div>';
+    }
+
+    // ── 提示词对比（明确区分系统提示词与用户提问）──
+    const sm = it.sample || {};
+
+    // 内部请求警告
+    if(it.isInternal || sm.isInternal){
+      html += '<div style="background:#1a1500;border-left:2px solid #d29922;'
+           +  'padding:8px 10px;border-radius:4px;margin:8px 0;font-size:11px">'
+           +  '⚠ 这是客户端内部请求（'
+           +  (it.internalKind || sm.internalKind || '未知') + '），'
+           +  '不是真实用户任务。</div>';
+    }
+
+    // ① 系统提示词（被治理的部分）
+    if(sm.systemBefore || sm.systemAfter){
+      const sbU = sm.systemBeforeUnits || 0;
+      const saU = sm.systemAfterUnits || 0;
+      const mode = sm.systemMode || 'keep';
+      const savedPct = sbU > 0 ? Math.round((1 - saU/sbU)*100) : 0;
+
+      html += '<div style="margin-top:12px;font-size:12px;color:#58a6ff;'
+           +  'font-weight:500">① 系统提示词'
+           +  ' <span class="tag-mode">'+mode+'</span>'
+           +  ' <span style="color:#6e7681;font-size:11px">'
+           +  fmtNum(sbU)+' → '+fmtNum(saU)+' 单位'
+           +  (savedPct ? '（省 '+savedPct+'%）' : '') + '</span></div>';
+
+      html += '<div style="font-size:11px;color:#6e7681;margin:6px 0 2px">'
+           +  '客户端原始提交：</div>';
+      html += '<div class="prompt-box" style="max-height:140px;'
+           +  'border-color:#f8514966">'
+           +  (sm.systemBefore||'(无系统提示词)').replace(/</g,'&lt;')
+           +  '</div>';
+
+      html += '<div style="font-size:11px;color:#6e7681;margin:8px 0 2px">'
+           +  '治理后提交：</div>';
+      html += '<div class="prompt-box" style="max-height:140px;'
+           +  'border-color:#3fb95066">'
+           +  (sm.systemAfter||'(无系统提示词)').replace(/</g,'&lt;')
+           +  '</div>';
+    }
+
+    // ② 用户提问（不被治理改动）
+    if(sm.userQuestion){
+      html += '<div style="margin-top:12px;font-size:12px;color:#3fb950;'
+           +  'font-weight:500">② 用户提问'
+           +  ' <span style="color:#6e7681;font-size:11px;font-weight:400">'
+           +  '（原样保留，不做替换）</span></div>';
+      html += '<div class="prompt-box" style="max-height:120px">'
+           +  (sm.userQuestion+'').replace(/</g,'&lt;') + '</div>';
+    } else if(sm.rawTask && !it.isInternal){
+      html += '<div style="margin-top:12px;font-size:12px;color:#3fb950;'
+           +  'font-weight:500">② 用户提问</div>';
+      html += '<div class="prompt-box" style="max-height:120px">'
+           +  (sm.rawTask+'').replace(/</g,'&lt;') + '</div>';
+    }
+
+    html += '</div></details>';
+  });
+
+  // 说明
+  html += '<div class="hint" style="margin-top:12px">'
+       +  (d.currency || '') + '<br>'
+       +  '每次请求的明细记在 <code>~/.glassbox/proxy-events.jsonl</code>，'
+       +  '可 <code>tail -f</code> 实时查看。</div>';
+
+  html += '<button class="copy-btn" style="margin-top:10px" '
+       +  'onclick="clearCost()">归档并清空成本记录</button>';
+
+  box.innerHTML = html;
+}
+
+async function clearCost(){
+  if(!confirm('将现有成本记录归档为 .old 并清空，继续？')) return;
+  try{
+    const r = await fetch('/admin/cost/clear',{method:'POST',
+      headers:{'Content-Type':'application/json'}, body:'{}'});
+    const d = await r.json();
+    if(d.ok){ loadCost(); }
+  }catch(e){ alert('清空失败: '+e.message); }
+}
+
+// ── 接入信息（baseURL / SK 复制）──
+async function loadEndpoint(){
+  try{
+    const r = await fetch('/admin/endpoint');
+    const d = await r.json();
+    renderEndpoint(d);
+  }catch(e){
+    $('epCards').innerHTML =
+      '<div class="hint" style="color:#f85149">读取接入信息失败: '
+      + e.message + '</div>';
+  }
+}
+
+function renderEndpoint(d){
+  const box = $('epCards');
+  let html = '';
+
+  // 每个 baseURL 一张卡片
+  (d.endpoints||[]).forEach((ep, i) => {
+    const id = 'ep'+i;
+    html += '<div class="ep-card">';
+    html += '<div class="ep-label">'+ep.label+'</div>';
+    html += '<div class="ep-row">'
+         +  '<span class="ep-key">baseURL</span>'
+         +  '<input id="'+id+'_url" readonly value="'+ep.baseUrl+'">'
+         +  '<button class="copy-btn" onclick="copyField(&quot;'+id+'_url&quot;,this)">复制</button>'
+         +  '</div>';
+    html += '</div>';
+  });
+
+  // SK 与 model 合并一张卡
+  const skVal = d.sk || '';
+  const skDisplay = d.requireSk
+    ? (skVal ? skVal : '（未设置，请在上方填写）')
+    : '（未开启校验，可留空）';
+  const skReadonly = (d.requireSk && skVal) ? '' : 'readonly';
+
+  html += '<div class="ep-card">';
+  html += '<div class="ep-label">密钥与模型</div>';
+  html += '<div class="ep-row">'
+       +  '<span class="ep-key">apiKey</span>'
+       +  '<input id="ep_sk" readonly value="'+skDisplay+'">'
+       +  '<button class="copy-btn"'
+       +  (d.requireSk && skVal ? '' : ' disabled style="opacity:.4"')
+       +  ' onclick="copyField(&quot;ep_sk&quot;,this)">复制</button>'
+       +  '</div>';
+  html += '<div class="ep-row">'
+       +  '<span class="ep-key">model</span>'
+       +  '<input id="ep_model" readonly value="'+d.alias+'">'
+       +  '<button class="copy-btn" onclick="copyField(&quot;ep_model&quot;,this)">复制</button>'
+       +  '</div>';
+  html += '</div>';
+
+  if(d.note){
+    html += '<div class="hint" style="margin-top:8px">'+d.note+'</div>';
+  }
+
+  box.innerHTML = html;
+}
+
+function copyField(inputId, btn){
+  const el = $(inputId);
+  if(!el) return;
+  const val = el.value || '';
+  if(!val || val.indexOf('（') === 0) {
+    btn.textContent = '无内容';
+    setTimeout(()=>{ btn.textContent='复制'; }, 1200);
+    return;
+  }
+
+  const done = () => {
+    btn.textContent = '已复制';
+    btn.classList.add('done');
+    setTimeout(()=>{
+      btn.textContent = '复制';
+      btn.classList.remove('done');
+    }, 1500);
+  };
+
+  // 优先用 clipboard API（需要 https 或 localhost）
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(val).then(done).catch(()=>{
+      fallbackCopy(el, done);
+    });
+  } else {
+    fallbackCopy(el, done);
+  }
+}
+
+function fallbackCopy(el, done){
+  el.removeAttribute('readonly');
+  el.select();
+  el.setSelectionRange(0, 99999);
+  try{
+    const ok = document.execCommand('copy');
+    if(ok) done();
+  }catch(e){ /* ignore */ }
+  el.setAttribute('readonly','');
+  window.getSelection().removeAllRanges();
+}
+
+// ── 环境安装 ──
+async function loadEnv(){
+  try{
+    const r = await fetch('/admin/env');
+    const d = await r.json();
+    renderEnv(d);
+  }catch(e){
+    $('envStatus').textContent = '环境检查失败: ' + e.message;
+  }
+}
+
+function renderEnv(d){
+  const bar = $('envBar');
+  const depsOk = d.depsOk;
+  const modelOk = d.model && d.model.complete;
+
+  bar.className = (depsOk && modelOk) ? 'ok' : 'warn';
+
+  let html = '';
+  // 依赖
+  html += '<span class="badge ' + (depsOk?'badge-ok':'badge-no') + '">'
+       + (depsOk ? '✓ 依赖就绪' : '✗ 依赖缺失') + '</span>';
+  // 模型
+  html += '<span class="badge ' + (modelOk?'badge-ok':'badge-no') + '">'
+       + (modelOk ? '✓ 模型就绪' : '✗ 模型缺失') + '</span>';
+  if(modelOk){
+    const mb = (d.model.totalBytes/1048576).toFixed(0);
+    html += '<span style="color:#6e7681">(' + mb + ' MB)</span>';
+  }
+  $('envStatus').innerHTML = html;
+
+  // 按钮显隐
+  $('btnInstall').style.display  = depsOk ? 'none' : 'inline-block';
+  $('btnDownload').style.display = modelOk ? 'none' : 'inline-block';
+  $('btnVerify').style.display   = (depsOk && modelOk) ? 'inline-block' : 'none';
+
+  // 下载地址输入框（模型缺失时显示）
+  $('envUrlBox').style.display = modelOk ? 'none' : 'block';
+  if(!modelOk && d.defaultUrl && !$('envUrl').placeholder.includes('http')){
+    $('envUrl').placeholder = '默认: ' + d.defaultUrl;
+  }
+}
+
+async function envAction(action){
+  const logs = $('envLogs');
+  const prog = $('envProgress');
+  const btns = ['btnInstall','btnDownload','btnVerify'];
+
+  btns.forEach(id => { const b=$(id); if(b) b.disabled = true; });
+  logs.style.display='block';
+  logs.textContent='';
+  prog.style.display='block';
+
+  const labels = {install:'安装依赖中…', download:'下载模型中…', verify:'验证中…'};
+  prog.textContent = labels[action] || '处理中…';
+
+  const body = {action};
+  if(action==='download'){
+    const u = $('envUrl').value.trim();
+    if(u) body.url = u;
+  }
+
+  try{
+    const r = await fetch('/admin/env', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const d = await r.json();
+
+    if(d.logs){
+      logs.textContent = d.logs.join('\n');
+      logs.scrollTop = logs.scrollHeight;
+    }
+    if(d.message){
+      logs.textContent += (logs.textContent?'\n':'') + d.message;
+    }
+
+    prog.textContent = d.ok ? '完成 ✓' : '未完成，请查看日志';
+    prog.style.color = d.ok ? '#3fb950' : '#f85149';
+
+    if(d.env) renderEnv(d.env);
+  }catch(e){
+    prog.textContent = '请求失败: ' + e.message;
+    prog.style.color = '#f85149';
+  }finally{
+    btns.forEach(id => { const b=$(id); if(b) b.disabled = false; });
+  }
+}
+
+function toggleScoringBackend(){
+  var be = ($('s_backend') || {}).value || 'openai';
+  var oBox = $('scoringOpenAIBox');
+  var lBox = $('scoringLayaBox');
+  var tip = $('s_backendTip');
+  if(oBox) oBox.style.display = (be === 'openai') ? 'block' : 'none';
+  if(lBox) lBox.style.display = (be === 'laya') ? 'block' : 'none';
+
+  // 两个后端的阈值各自独立，切换时不做覆盖：
+  //   面板填的 laya=30 会一直保持，切回 openai 仍用它自己的 80
+
+  if(tip){
+    if(be === 'openai'){
+      tip.innerHTML = '调 OpenAI 兼容接口打分。<b>分片并发</b>（默认每片 25 个工具、'
+        + '并发 6），实测比串行快 8 倍。精度最高，但小模型延迟波动大（7-76 秒/片）。';
+    } else {
+      tip.innerHTML = '调 <b>laya 决策模型</b>（fastapi /v1/systemone）打分。'
+        + '<b>一次请求提交全部工具</b>（laya 最优用法，实测 47ms/个）。'
+        + '速度快，但精度有限（48-75%），倾向高召回。';
+    }
+  }
+}
+
+async function checkLayaScoring(){
+  var box = $('s_layaStatus');
+  box.textContent = '检查中…';
+  try{
+    var r = await fetch('/admin/laya/probe');
+    var d = await r.json();
+    if(d.ready){
+      var ms = d.decision ? d.decision.ms : 0;
+      box.innerHTML = '<span style="color:#3fb950">\u2713 可用</span> '
+        + '<span style="color:#6e7681">' + (d.configured || '') + '</span> '
+        + '<span style="color:#6e7681">' + ms + 'ms</span>';
+    } else {
+      box.innerHTML = '<span style="color:#f85149">\u2717 不可用</span> '
+        + '<span style="color:#6e7681">请先在 ③-b 配置 laya 服务地址</span>';
+    }
+  }catch(e){
+    box.innerHTML = '<span style="color:#f85149">检查失败: ' + e.message + '</span>';
+  }
+}
+
+function toggleLayaDeploy(){
+  var el = $('layaDeploy');
+  if(!el) return;
+  el.style.display = (el.style.display === 'none') ? 'block' : 'none';
+}
+
+// ══ laya 部署命令生成 ══
+function genLayaCmd(){
+  var repo = ($('dp_repo').value || '').trim();
+  var dir = ($('dp_dir').value || 'laya-cpu-docker').trim();
+  var image = ($('dp_image').value || '').trim();
+  var port = ($('dp_port').value || '58181').trim();
+  var maxLoaded = ($('dp_maxloaded').value || '3').trim();
+  var threads = ($('dp_threads').value || '8').trim();
+  var mem = ($('dp_mem').value || '8g').trim();
+  var mount = ($('dp_mount').value || '').trim();
+  var models = ($('dp_models').value || 'english,multilingual,typed-decisions').trim();
+
+  var L = [];
+  L.push('# ═══ laya-cpu 自托管部署 ═══');
+  L.push('');
+  L.push('# 1. 克隆仓库');
+  L.push('git clone ' + repo);
+  L.push('cd ' + dir);
+  L.push('');
+  L.push('# 2. 写入环境配置（.env）');
+  L.push('cat > .env <<EOF');
+  L.push('LAYA_DEVICE=cpu');
+  L.push('LAYA_MODELS=' + models);
+  L.push('LAYA_PRELOAD=1');
+  L.push('LAYA_AUTO_TASK=1');
+  L.push('LAYA_MAX_LOADED=' + maxLoaded);
+  L.push('LAYA_THREADS=' + threads);
+  L.push('LAYAHOST=0.0.0.0');
+  L.push('LAYA_PORT=8000');
+  L.push('HF_HUB_OFFLINE=1');
+  L.push('EOF');
+  L.push('');
+  L.push('# 3. 启动（端口 ' + port + '，内存上限 ' + mem + '）');
+  var BS = '\\';   // 反斜杠字符（用于 shell 续行）
+  if(mount){
+    L.push('docker run -d --name laya-cpu ' + BS);
+    L.push('  --restart unless-stopped ' + BS);
+    L.push('  --memory ' + mem + ' ' + BS);
+    L.push('  -p ' + port + ':8000 ' + BS);
+    L.push('  -v ' + mount + ':/models:ro ' + BS);
+    L.push('  --env-file .env ' + BS);
+    L.push('  ' + image);
+  } else {
+    L.push('docker compose up -d');
+    L.push('');
+    L.push('# 若 compose 未配置端口/内存，改用：');
+    L.push('# docker run -d --name laya-cpu --restart unless-stopped ' + BS);
+    L.push('#   --memory ' + mem + ' -p ' + port + ':8000 ' + BS);
+    L.push('#   --env-file .env ' + image);
+  }
+  L.push('');
+  L.push('# 4. 等待加载（约 240 秒），然后验证');
+  L.push('curl http://127.0.0.1:' + port + '/health');
+  L.push('');
+  L.push('# 5. 测试决策能力');
+  // 用变量承载 shell 需要的特殊字符，避免手写转义出错
+  var SQ = String.fromCharCode(39);   // '
+  L.push('curl -X POST http://127.0.0.1:' + port + '/v1/systemone ' + BS);
+  L.push('  -H "Content-Type: application/json" ' + BS);
+  L.push('  -H "Authorization: Bearer sk-test" ' + BS);
+  L.push("  -d " + SQ + '{"state":"default","questions":');
+  L.push('       {"q1":{"type":"noul","instructions":"test"}}}' + SQ);
+  L.push('');
+  L.push('# 6. 在面板「服务地址」填：http://<本机IP>:' + port);
+  L.push('#    然后点「探测服务状态」');
+
+  $('layaCmdText').textContent = L.join('\n');
+  $('layaCmd').style.display = 'block';
+}
+
+function copyLayaCmd(){
+  var el = $('layaCmdText');
+  if(!el || !el.textContent) { genLayaCmd(); el = $('layaCmdText'); }
+  var txt = el.textContent || '';
+  if(!txt) return;
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(function(){
+      var btn = event && event.target;
+      if(btn){ var o = btn.textContent; btn.textContent = '已复制';
+        setTimeout(function(){ btn.textContent = o; }, 1500); }
+    }).catch(function(){
+      var ta = document.createElement('textarea');
+      ta.value = txt; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); document.body.removeChild(ta);
+    });
+  } else {
+    var ta = document.createElement('textarea');
+    ta.value = txt; document.body.appendChild(ta); ta.select();
+    document.execCommand('copy'); document.body.removeChild(ta);
+  }
+}
+
+async function saveLayaDeploy(){
+  var cfg = {
+    repo: $('dp_repo').value,
+    dir: $('dp_dir').value,
+    image: $('dp_image').value,
+    port: $('dp_port').value,
+    maxLoaded: $('dp_maxloaded').value,
+    threads: $('dp_threads').value,
+    memory: $('dp_mem').value,
+    mount: $('dp_mount').value,
+    models: $('dp_models').value
+  };
+  try{
+    var r = await fetch('/admin/laya/deploy', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(cfg)
+    });
+    var d = await r.json();
+    if(d.ok){
+      var st = $('lyStatus');
+      st.innerHTML = '<div class="hint" style="color:#3fb950">'
+        + '\u2713 部署参数已保存</div>';
+    } else {
+      alert('保存失败: ' + ((d.error && d.error.message) || ''));
+    }
+  }catch(e){ alert('保存失败: ' + e.message); }
+}
+
+async function loadPaths(){
+  var box = $('pathsInfo');
+  if(!box) return;
+  try{
+    var r = await fetch('/admin/paths');
+    var d = await r.json();
+    if(d.error){ box.textContent = '读取失败: ' + d.error.message; return; }
+    var html = '';
+    html += '<span class="k">数据目录</span><span class="v">'
+         + (d.dataDir || '') + '</span>';
+    if(d.dataInProject) html += ' <span class="ok">\u2713 项目内</span>';
+    else html += ' <span class="warn">\u26a0 项目外</span>';
+    html += '<br><span class="k">数据库</span><span class="v">'
+         + (d.dbPath || '') + '</span>';
+    if(d.dbExists){
+      html += ' <span class="ok">' + (d.dbSizeMB || 0) + ' MB';
+      if(d.records != null) html += ' \u00b7 ' + d.records + ' 条';
+      html += '</span>';
+    } else {
+      html += ' <span class="warn">未创建</span>';
+    }
+    html += '<br><span class="k">向量模型</span><span class="v">'
+         + (d.modelDir || '') + '</span>';
+    if(d.modelReady){
+      html += ' <span class="ok">\u2713 ' + (d.modelSizeMB || 0) + ' MB</span>';
+    } else {
+      html += ' <span class="warn">未安装</span>';
+    }
+    html += '<br><span class="k">项目根</span><span class="v">'
+         + (d.projectDir || '') + '</span>';
+    box.innerHTML = html;
+  }catch(e){
+    box.textContent = '读取失败: ' + e.message;
+  }
+}
+
+async function loadDeps(){
+  var box = $('depsInfo');
+  if(!box) return;
+  try{
+    var r = await fetch('/admin/deps');
+    var d = await r.json();
+    if(d.error){ box.textContent = '检查失败: ' + d.error.message; return; }
+    var html = '<span class="k">依赖</span>';
+    if(d.allInProject){
+      html += '<span class="ok">\u2713 全部在项目内（可复制目录迁移）</span>';
+    } else if(d.allOk){
+      html += '<span class="warn">\u26a0 有依赖在项目外，迁移会丢</span>';
+    } else {
+      html += '<span style="color:#f85149">\u2717 缺少: ' + d.missing.join(', ') + '</span>';
+    }
+    html += '<br><span class="k">包目录</span><span class="v">'
+         + (d.pkgsDir || '') + '</span>';
+    html += '<br><span class="k">Python</span>'
+         + (d.pythonVersion || '') + ' \u00b7 ' + (d.python || '');
+    html += '<br><span class="k">清单</span>';
+    (d.deps || []).forEach(function(it){
+      var tag = it.inProject ? '\u2713项目内'
+              : (it.ok ? '\u26a0项目外' : '\u2717缺失');
+      var col = it.inProject ? '#3fb950'
+              : (it.ok ? '#d29922' : '#f85149');
+      html += ' <span style="color:' + col + '">' + it.pip + '(' + tag + ')</span>';
+    });
+    box.innerHTML = html;
+  }catch(e){
+    box.textContent = '检查失败: ' + e.message;
+  }
+}
+
+async function installDeps(){
+  var box = $('depsInfo');
+  if(!confirm('将把依赖安装到 .glassbox/pkgs（约 150MB，需数分钟）。' + '\n'
+    + '这样整个项目目录可以复制迁移。继续？')) return;
+  box.innerHTML = '<span class="warn">安装中，请稍候（可能需几分钟）…</span>';
+  try{
+    var r = await fetch('/admin/deps/install', {method:'POST'});
+    var d = await r.json();
+    if(d.ok){
+      box.innerHTML = '<span class="ok">\u2713 ' + (d.message || '安装完成')
+        + '</span>';
+      setTimeout(loadDeps, 800);
+    } else {
+      box.innerHTML = '<span style="color:#f85149">\u2717 '
+        + (d.message || '安装失败') + '</span>';
+    }
+  }catch(e){
+    box.innerHTML = '<span style="color:#f85149">安装失败: ' + e.message + '</span>';
+  }
+}
+
+async function probeLaya(){
+  var box = $('lyStatus');
+  box.innerHTML = '<div class="hint">探测中…</div>';
+  try{
+    var r = await fetch('/admin/laya/probe');
+    var d = await r.json();
+    if(d.error){
+      box.innerHTML = '<div class="hint" style="color:#f85149">'
+        + (d.error.message || '探测失败') + '</div>';
+      return;
+    }
+    var html = '<div style="font-size:12px;line-height:1.9">';
+    (d.nodes || []).forEach(function(n){
+      var cls = n.ok ? 'badge-ok' : 'badge-no';
+      html += '<span class="badge ' + cls + '">'
+           +  (n.ok ? '\u2713 \u53ef\u7528' : '\u2717 \u4e0d\u53ef\u7528')
+           +  '</span> <code style="font-size:11px">' + n.url + '</code> '
+           +  '<span style="color:#6e7681;font-size:11px">' + n.ms + 'ms</span>';
+      if(n.ok && n.info){
+        var loaded = (n.info.loaded || []).join(', ');
+        if(loaded){
+          html += '<span style="color:#484f58;font-size:10px;margin-left:6px">'
+               +  loaded + '</span>';
+        }
+      }
+      if(n.error){
+        html += '<div style="color:#f0883e;font-size:11px">'
+             +  String(n.error).replace(/</g,'&lt;') + '</div>';
+      }
+      html += '<br>';
+    });
+    if(d.decision){
+      if(d.decision.ok){
+        html += '<div style="color:#3fb950;margin-top:6px">'
+             +  '\u2713 \u51b3\u7b56\u6d4b\u8bd5\u901a\u8fc7\uff0c'
+             +  '\u5ef6\u8fdf ' + d.decision.ms + 'ms</div>';
+      } else if(d.decision.error){
+        html += '<div style="color:#f0883e;font-size:11px;margin-top:6px">'
+             +  String(d.decision.error).replace(/</g,'&lt;') + '</div>';
+      }
+    }
+    html += '</div>';
+    box.innerHTML = html;
+  }catch(e){
+    box.innerHTML = '<div class="hint" style="color:#f85149">'
+      + e.message + '</div>';
+  }
+}
+
+function toggleEmb(){
+  const p = $('e_provider').value;
+  const needRemote = (p === 'remote' || p === 'auto');
+  const box = $('embRemoteBox');
+  if(box) box.style.display = needRemote ? 'block' : 'none';
+  const dim = $('e_dim');
+  if(dim) dim.disabled = (p === 'local');
+}
+
+async function probeEmb(){
+  const box = $('embStatus');
+  box.innerHTML = '<div class="hint">探测中…</div>';
+  try{
+    const r = await fetch('/admin/embedding/probe');
+    const d = await r.json();
+    let html = '';
+    const okL = d.local && d.local.available;
+    const okR = d.remote && d.remote.available;
+
+    html += '<div style="font-size:12px;line-height:1.8">';
+    html += '<span class="badge ' + (okL?'badge-ok':'badge-no') + '">'
+         +  (okL?'✓ 本地可用':'✗ 本地不可用') + '</span>';
+    if(d.local && d.local.modelDir)
+      html += '<span style="color:#6e7681;font-size:11px;margin-left:6px">'
+           +  d.local.modelDir + '</span>';
+    html += '<br>';
+
+    html += '<span class="badge ' + (okR?'badge-ok':'badge-no') + '">'
+         +  (okR?'✓ 外部可用':'✗ 外部不可用') + '</span>';
+    if(d.remote && d.remote.dim)
+      html += '<span style="color:#6e7681;font-size:11px;margin-left:6px">'
+           +  '维度 ' + d.remote.dim + '</span>';
+    if(d.remote && d.remote.error)
+      html += '<div style="color:#f0883e;font-size:11px;margin:4px 0 0 0">'
+           +  d.remote.error.replace(/</g,'&lt;') + '</div>';
+    html += '<br>';
+
+    html += '<b>实际生效：' + (d.effective || 'none') + '</b>';
+    if(d.error)
+      html += '<div style="color:#f85149;font-size:11px">'
+           +  d.error.replace(/</g,'&lt;') + '</div>';
+    html += '</div>';
+    box.innerHTML = html;
+  }catch(e){
+    box.innerHTML = '<div class="hint" style="color:#f85149">探测失败: '
+      + e.message + '</div>';
+  }
+}
+
+function toggleSys(){
+  const m=$('g_sysmode').value;
+  $('g_sysprompt').disabled = (m!=='replace');
+  $('g_syskeep').disabled = (m!=='extract');
+}
+function toggleHmode(){
+  const m=$('g_hmode').value;
+  $('g_hkeep').disabled = (m==='full');
+}
+function genSk(){
+  const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let s='sk-gb-';
+  const arr=new Uint8Array(32);
+  crypto.getRandomValues(arr);
+  for(const b of arr) s+=chars[b%chars.length];
+  $('p_sk').value=s;
+  $('msg').className='ok';
+  $('msg').textContent='已生成密钥，记得点「保存配置」后复制到客户端 apiKey';
+}
+async function load(){
+  const r = await fetch('/admin/config');
+  const c = await r.json();
+  const g = c.governance||{}, sc=c.scoring||{}, wk=c.working||{};
+
+  const px = c.proxy||{};
+  $('p_host').value = px.host||'127.0.0.1';
+  $('p_port').value = px.port||8788;
+  $('p_sk').value = px.sk||'';
+  $('p_requiresk').value = px.requireSk?'1':'0';
+
+  $('s_url').value=sc.url||''; $('s_sk').value=sc.sk||'';
+  $('s_model').value=sc.model||'';
+  $('s_chunk').value=sc.maxPerChunk||25;
+  $('s_conc').value=sc.concurrency||6;
+  $('s_thr').value=sc.threshold||80;
+
+  $('w_url').value=wk.url||''; $('w_sk').value=wk.sk||'';
+  $('w_model').value=wk.model||'';
+
+  // 评分后端
+  const sc0 = c.scoring || {};
+  if($('s_backend')) $('s_backend').value = sc0.backend || 'openai';
+  // 阈值按后端分别填入
+  var tbb = sc0.thresholdByBackend || {};
+  var be0 = sc0.backend || 'openai';
+  if($('s_thr')){
+    $('s_thr').value = (tbb.openai != null)
+      ? tbb.openai : (be0 === 'openai' && sc0.threshold != null ? sc0.threshold : 80);
+  }
+  if($('s_thr2')){
+    $('s_thr2').value = (tbb.laya != null)
+      ? tbb.laya : (be0 === 'laya' && sc0.threshold != null ? sc0.threshold : 30);
+  }
+  toggleScoringBackend();
+
+  const ly = (c.governance || {}).laya || {};
+  if($('ly_url')) $('ly_url').value = ly.url || '';
+  if($('ly_fallback')) $('ly_fallback').value = ly.fallbackUrl || '';
+  if($('ly_sk')) $('ly_sk').value = ly.sk || '';
+  if($('ly_timeout')) $('ly_timeout').value = ly.timeoutSec || 30;
+  if($('ly_enabled')) $('ly_enabled').value = (ly.enabled === false) ? '0' : '1';
+  // 部署参数
+  const dp = ly.deploy || {};
+  if($('dp_repo')) $('dp_repo').value = dp.repo || 'https://github.com/aspnmy/laya-cpu-docker.git';
+  if($('dp_dir')) $('dp_dir').value = dp.dir || 'laya-cpu-docker';
+  if($('dp_image')) $('dp_image').value = dp.image || 'ghcr.io/aspnmy/laya-cpu:0.4.31-165';
+  if($('dp_port')) $('dp_port').value = dp.port || 58181;
+  if($('dp_maxloaded')) $('dp_maxloaded').value = dp.maxLoaded || 3;
+  if($('dp_threads')) $('dp_threads').value = dp.threads || 8;
+  if($('dp_mem')) $('dp_mem').value = dp.memory || '8g';
+  if($('dp_mount')) $('dp_mount').value = dp.mount || '';
+  if($('dp_models')) $('dp_models').value = dp.models || 'english,multilingual,typed-decisions';
+
+  const em = c.embedding || {};
+  $('e_provider').value = em.provider || 'local';
+  $('e_dim').value = em.dim || 1024;
+  $('e_dir').value = em.modelDir || '';
+  $('e_url').value = em.url || '';
+  $('e_sk').value = em.sk || '';
+  $('e_model').value = em.model || '';
+  toggleEmb();
+
+  $('g_sysmode').value=g.systemMode||'replace';
+  $('g_sysprompt').value=g.systemPrompt||'';
+  $('g_syskeep').value=(g.systemExtractKeep||[]).join(',');
+
+  $('g_hmode').value=g.historyMode||'diff';
+  $('g_hauto').value=(g.historyAutoSwitch!==false)?'1':'0';
+  $('g_hthr').value=g.historyTokenThreshold||20000;
+  $('g_hkeep').value=g.recentKeep||8;
+  $('g_hbiz').value=JSON.stringify(g.historyModeByBiz||{});
+
+  $('g_preset').value=g.preset||'all';
+  $('g_tools').value=g.toolsMode||'summary';
+  $('g_prompt').value=g.promptMode||'clean';
+  $('g_ttl').value=g.cacheTtlSec||3600;
+  $('g_henable').value=(g.historyEnabled!==false)?'1':'0';
+  $('g_hmin').value=g.historyMinUnits||8000;
+  $('g_dttl').value=g.ttlSec||604800;
+  $('g_dmax').value=g.maxLifetimeSec||2592000;
+
+  toggleSys(); toggleHmode();
+  loadEnv();
+  loadEndpoint();
+  loadPaths();
+  loadDeps();
+
+  // 恢复上次访问的 tab（成本页才拉数据）
+  let tab = 'settings';
+  try{ tab = localStorage.getItem('glassbox-tab') || 'settings'; }catch(e){}
+  switchTab(tab);
+}
+async function save(){
+  let biz={};
+  try{ biz=JSON.parse($('g_hbiz').value||'{}') }catch(e){
+    $('msg').className='err'; $('msg').textContent='业务主题覆盖不是合法 JSON'; return;
+  }
+  const body={
+    proxy:{host:$('p_host').value,port:+$('p_port').value,
+      sk:$('p_sk').value,requireSk:$('p_requiresk').value==='1'},
+    scoring:(function(){
+      // 两个后端的阈值分别保存，切换后端时保留各自的值
+      // 当前后端用面板填的值（面板填 30 就按 30 跑）
+      var be = ($('s_backend')||{}).value || 'openai';
+      var vO = ($('s_thr')||{}).value;
+      var vL = ($('s_thr2')||{}).value;
+      var num = function(v, d){
+        var n = parseInt(v, 10);
+        return isNaN(n) ? d : n;
+      };
+      var tO = num(vO, 80);
+      var tL = num(vL, 30);
+      return {
+        backend: be,
+        threshold: (be === 'laya') ? tL : tO,
+        thresholdByBackend: {openai: tO, laya: tL},
+        url: ($('s_url')||{}).value || '',
+        sk: ($('s_sk')||{}).value || '',
+        model: ($('s_model')||{}).value || '',
+        maxPerChunk: num(($('s_chunk')||{}).value, 25),
+        concurrency: num(($('s_conc')||{}).value, 6)
+      };
+    })(),
+    working:{url:$('w_url').value,sk:$('w_sk').value,model:$('w_model').value},
+    embedding:{provider:$('e_provider').value,dim:+$('e_dim').value,
+      modelDir:$('e_dir').value,url:$('e_url').value,
+      sk:$('e_sk').value,model:$('e_model').value},
+    governance:{
+      systemMode:$('g_sysmode').value,
+      systemPrompt:$('g_sysprompt').value,
+      systemExtractKeep:$('g_syskeep').value.split(',').map(s=>s.trim()).filter(Boolean),
+      historyMode:$('g_hmode').value,
+      historyAutoSwitch:$('g_hauto').value==='1',
+      historyTokenThreshold:+$('g_hthr').value,
+      recentKeep:+$('g_hkeep').value,
+      historyModeByBiz:biz,
+      laya:{enabled:(($('ly_enabled')||{}).value||'1')==='1',
+            url:($('ly_url')||{}).value || '',
+            fallbackUrl:($('ly_fallback')||{}).value || '',
+            sk:($('ly_sk')||{}).value || '',
+            timeoutSec:+((($('ly_timeout')||{}).value)||30),
+            deploy:{repo:(($('dp_repo')||{}).value)||'',
+                    dir:(($('dp_dir')||{}).value)||'',
+                    image:(($('dp_image')||{}).value)||'',
+                    port:+((($('dp_port')||{}).value)||58181),
+                    maxLoaded:+((($('dp_maxloaded')||{}).value)||3),
+                    threads:+((($('dp_threads')||{}).value)||8),
+                    memory:(($('dp_mem')||{}).value)||'8g',
+                    mount:(($('dp_mount')||{}).value)||'',
+                    models:(($('dp_models')||{}).value)||''}},
+      preset:$('g_preset').value,
+      toolsMode:$('g_tools').value,
+      promptMode:$('g_prompt').value,
+      cacheTtlSec:+$('g_ttl').value,
+      historyEnabled:$('g_henable').value==='1',
+      historyMinUnits:+$('g_hmin').value,
+      ttlSec:+$('g_dttl').value,
+      maxLifetimeSec:+$('g_dmax').value
+    }
+  };
+  const r=await fetch('/admin/config',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const d=await r.json();
+  const m=$('msg');
+
+  if(!d.ok){
+    m.className='err';
+    m.textContent='保存失败：'+JSON.stringify(d.error);
+    return;
+  }
+
+  m.className='ok';
+  m.textContent='配置已保存 → '+d.path;
+  loadEndpoint();          // 刷新接入信息卡片
+
+  // host/port 变更 → 提示重启
+  if(d.needRestart){
+    showRestartDialog(d.restartReason, body.proxy);
+  }
+}
+
+// ── 重启确认框 ──
+function showRestartDialog(reason, proxyCfg){
+  const dlg=$('restartDlg');
+  $('restartReason').textContent = reason || '配置变更需要重启才能生效';
+  const host = proxyCfg.host==='0.0.0.0' ? location.hostname : proxyCfg.host;
+  $('restartTarget').textContent = 'http://'+host+':'+proxyCfg.port+'/admin';
+  dlg.style.display='flex';
+}
+
+function closeRestartDialog(){
+  $('restartDlg').style.display='none';
+}
+
+async function doRestart(){
+  const btn=$('restartBtn');
+  btn.disabled=true;
+  btn.textContent='重启中…';
+  $('restartStatus').textContent='正在拉起新进程，请稍候…';
+
+  try{
+    const r=await fetch('/admin/restart',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:'{}'});
+    const d=await r.json();
+    if(d.ok){
+      $('restartStatus').textContent=
+        '重启指令已发出。3 秒后自动刷新…';
+      const target=d.host==='0.0.0.0'
+        ? 'http://'+location.hostname+':'+d.port+'/admin'
+        : 'http://'+d.host+':'+d.port+'/admin';
+      setTimeout(()=>{ location.href = target; }, 3000);
+    } else {
+      $('restartStatus').textContent='重启失败：'+(d.error||'未知');
+      btn.disabled=false; btn.textContent='确认重启';
+    }
+  }catch(e){
+    // 进程被杀导致连接中断，属于正常现象
+    $('restartStatus').textContent='进程已退出，3 秒后自动刷新…';
+    setTimeout(()=>{ location.reload(); }, 3000);
+  }
+}
+load();

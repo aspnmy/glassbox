@@ -1,0 +1,752 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>GlassBox · 提示词透明盒 · 配置面板</title>  <link rel="stylesheet" href="/admin/static/admin.css">
+</head><body>
+
+<h1>GlassBox <span style="font-size:12px;color:#6e7681;font-weight:400">提示词透明盒</span></h1>
+<div class="sub">端侧治理微型网关 · 配置后端模型 · 提示词治理 · 工具缩水 · 历史量化</div>
+<div class="sub" style="margin-top:-12px">
+  客户端模型别名：<code style="background:#161b22;padding:2px 6px;border-radius:3px;color:#79c0ff">aspnmy/glassbox-20261114</code>
+  <span style="color:#484f58">（日期即版本号，与业务流程无关）</span>
+</div>
+
+<div id="tabBar"><button class="tab-btn active" data-tab="settings" onclick="switchTab('settings')">设置</button><button class="tab-btn" data-tab="cost" onclick="switchTab('cost')">成本对比<span class="cnt" id="costCnt" style="display:none">0</span></button><button class="tab-btn" data-tab="rag" onclick="switchTab('rag')">RAG 数据</button></div>
+
+<div id="paneSettings" class="tab-pane active">
+<div id="envBar" class="warn">
+  <div class="row">
+    <div class="status" id="envStatus">正在检查环境…</div>
+    <button class="env-btn" id="btnInstall" onclick="envAction('install')" style="display:none">安装依赖</button>
+    <button class="env-btn" id="btnDownload" onclick="envAction('download')" style="display:none">下载模型</button>
+    <button class="env-btn" id="btnVerify" onclick="envAction('verify')" style="display:none">验证安装</button>
+  </div>
+  <div id="envProgress"></div>
+  <div id="envLogs"></div>
+</div>
+
+<div id="envUrlBox" style="display:none;margin:10px 0">
+  <label for="envUrl">模型下载地址 <span class="en">modelUrl</span></label>
+  <input id="envUrl" placeholder="留空用默认 HuggingFace 源；可填内网镜像或 file:// 路径">
+  <div class="hint">约 596 MB。内网环境建议填本地镜像地址，或先把模型放到本地再用 file:// 引用</div>
+</div>
+
+<div id="pathsBar">
+  <div style="display:flex;justify-content:space-between;align-items:center;
+    margin-bottom:8px">
+    <b style="font-size:12px;color:#58a6ff">运行数据位置</b>
+    <span class="hint" style="margin:0">所有依赖都在项目目录内，可整体迁移</span>
+  </div>
+  <div id="pathsInfo" style="font-size:11px;line-height:1.9;
+    font-family:ui-monospace,monospace;color:#8b949e">
+    加载中…
+  </div>
+  <div id="depsInfo" style="font-size:11px;line-height:1.9;
+    font-family:ui-monospace,monospace;color:#8b949e;margin-top:10px;
+    padding-top:10px;border-top:1px solid #21262d">
+    依赖检查中…
+  </div>
+  <div style="margin-top:8px;display:flex;gap:8px">
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px"
+            onclick="loadDeps()">刷新依赖状态</button>
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+            background:#21262d" onclick="installDeps()">安装依赖到项目</button>
+  </div>
+</div>
+
+<h2>⓪ 代理节点 <span class="tag">客户端如何接入本组件</span></h2>
+<div class="hint">本代理对客户端暴露 OpenAI 兼容端点。<b>点右侧按钮可直接复制</b>到客户端配置。</div>
+
+<div id="epCards">
+  <div class="hint" style="padding:10px 0">正在读取接入信息…</div>
+</div>
+
+<div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin:10px 0">
+  <b style="color:#8b949e">配置说明</b>：<br>
+  · <b>baseURL</b> → 上方复制的地址<br>
+  · <b>apiKey</b>  → 上方复制的密钥（若开启了强制校验）<br>
+  · <b>model</b>   → 上方复制的别名，内部会自动切到工作模型<br>
+  <br>
+  <b style="color:#f0883e">局域网提示</b>：监听地址选 <code>0.0.0.0</code> 时，
+  会同时列出本机回环地址与局域网 IP 地址；其他机器用局域网 IP 那条。
+</div>
+
+<div class="row">
+  <div>
+    <label for="p_host">监听地址 <span class="en">host</span></label>
+    <select id="p_host">
+      <option value="127.0.0.1">127.0.0.1 —— 仅本机访问（安全）</option>
+      <option value="0.0.0.0">0.0.0.0 —— 局域网可访问（需设 SK）</option>
+    </select>
+    <div class="hint">0.0.0.0 时其他机器可通过本机 IP 访问本代理</div>
+  </div>
+  <div>
+    <label for="p_port">监听端口 <span class="en">port</span></label>
+    <input id="p_port" type="number" value="8788" min="1" max="65535">
+    <div class="hint">改端口后需重启代理生效</div>
+  </div>
+</div>
+
+<label for="p_sk">接入密钥 <span class="en">sk</span></label>
+<input id="p_sk" placeholder="留空则不修改；客户端 apiKey 填这个值">
+<div class="hint">端侧代理自身的鉴权 SK（单一用户，暂不支持多租户）</div>
+
+<label for="p_requiresk">强制校验 <span class="en">requireSk</span></label>
+<select id="p_requiresk">
+  <option value="0">关闭 —— 本机访问无需密钥（仅建议 127.0.0.1 时用）</option>
+  <option value="1">开启 —— 必须携带正确密钥才能访问</option>
+</select>
+<div class="hint">绑定 0.0.0.0 时必须开启，否则局域网任何人可访问</div>
+
+<div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin-top:10px">
+  <b style="color:#8b949e">自动生成密钥</b>：点下面的按钮生成一个随机 SK，
+  然后复制到客户端配置的 apiKey 里。<br>
+  <button type="button" onclick="genSk()" style="margin-top:8px;padding:6px 14px;background:#1f6feb;font-size:12px">生成随机密钥</button>
+</div>
+
+<h2>① 评分模型 <span class="tag">用于工具关联打分</span></h2>
+<div class="hint">工具缩水前先给每个工具打 0-100 分，低于阈值的剔除。
+  <b>打分后端可切换</b>：可以调 OpenAI 兼容模型，也可以调 laya 决策模型。</div>
+
+<div class="row">
+  <div style="flex:1.2">
+    <label for="s_backend">打分后端 <span class="en">backend</span></label>
+    <select id="s_backend" onchange="toggleScoringBackend()">
+      <option value="openai">OpenAI 兼容 —— 分片并发，精度高</option>
+      <option value="laya">laya 决策模型（fastapi）—— 一次全量，快</option>
+    </select>
+    <div class="hint">选择后只需填对应后端的地址参数</div>
+  </div>
+  <div style="flex:2">
+    <label>当前后端说明</label>
+    <div id="s_backendTip" style="font-size:11px;color:#8b949e;
+      background:#0d1117;border:1px solid #21262d;border-radius:4px;
+      padding:8px;line-height:1.6"></div>
+  </div>
+</div>
+
+<div id="scoringOpenAIBox">
+<label for="s_url">接口地址 <span class="en">url</span></label>
+<input id="s_url" placeholder="http://10.168.3.123:31400/v1">
+<div class="hint">评分模型所在网关的 OpenAI 兼容端点，需以 <code>/v1</code> 结尾</div>
+
+<label for="s_sk">访问密钥 <span class="en">sk</span></label>
+<input id="s_sk" placeholder="留空则不修改现有值">
+<div class="hint">评分模型的 API Key；留空或显示打码值时不覆盖</div>
+
+<div class="row">
+  <div>
+    <label for="s_model">模型名称 <span class="en">model</span></label>
+    <input id="s_model" placeholder="aspnmy/qwen3.8-27b-local">
+    <div class="hint">建议用本地小模型，零成本</div>
+  </div>
+  <div>
+    <label for="s_chunk">每片工具数 <span class="en">maxPerChunk</span></label>
+    <input id="s_chunk" type="number" value="25" min="5" max="100">
+    <div class="hint">单次请求给模型几个工具，实测 15-30 较优</div>
+  </div>
+  <div>
+    <label for="s_conc">并发分片数 <span class="en">concurrency</span></label>
+    <input id="s_conc" type="number" value="6" min="1" max="32">
+    <div class="hint">并行请求数，实测并行比串行快 8 倍</div>
+  </div>
+  <div>
+    <label for="s_thr">保留分数阈值 <span class="en">threshold</span></label>
+    <input id="s_thr" type="number" value="80" min="0" max="100">
+    <div class="hint">
+      <b style="color:#3fb950">实测 80 较优</b>（默认 80）<br>
+      ≥此分的工具保留，低于则剔除
+    </div>
+  </div>
+</div>
+</div>
+
+<div id="scoringLayaBox" style="display:none">
+  <div class="hint" style="border-left:2px solid #f0883e;padding-left:12px">
+    使用 ③-b 区配置的 laya 决策模型打分。无需重复填写地址，
+    只需在下方确认启用并设置阈值。
+    <br><br>
+    <b style="color:#f0883e">精度说明</b>：laya 是 0.6B 轻量决策模型，
+    在"任务-工具语义匹配"上精度有限（实测准确率 48-75%，倾向高召回）。
+    适合作为粗筛或大模型不可用时的兜底，不建议独自承担缩水职责。
+  </div>
+  <div class="row" style="margin-top:10px">
+    <div>
+      <label for="s_layaStatus">laya 服务状态</label>
+      <div id="s_layaStatus" style="font-size:11px;color:#8e949e;
+        padding:6px 0">未检查</div>
+    </div>
+    <div>
+      <label for="s_thr2">保留分数阈值 <span class="en">threshold</span></label>
+      <input id="s_thr2" type="number" value="30" min="0" max="100">
+      <div class="hint">
+        <b style="color:#3fb950">实测 30 更优</b>（默认 30）<br>
+        三档映射：直接需要=90 / 可能有用=30 / 完全无关=0<br>
+        <span style="color:#f0883e">laya 倾向高召回，设 80 会误删大量相关工具</span>
+      </div>
+    </div>
+    <div style="display:flex;align-items:flex-end">
+      <button type="button" class="env-btn" style="padding:6px 14px"
+              onclick="checkLayaScoring()">检查 laya</button>
+    </div>
+  </div>
+</div>
+
+<h2>② 工作模型 <span class="tag">实际执行任务</span></h2>
+<div class="hint">客户端的 <code>model</code> 字段会被忽略，一律用这里配置的模型。</div>
+
+<label for="w_url">接口地址 <span class="en">url</span></label>
+<input id="w_url" placeholder="http://10.168.3.123:31400/v1">
+<div class="hint">工作模型所在网关的 OpenAI 兼容端点</div>
+
+<label for="w_sk">访问密钥 <span class="en">sk</span></label>
+<input id="w_sk" placeholder="留空则不修改现有值">
+<div class="hint">工作模型的 API Key</div>
+
+<label for="w_model">模型名称 <span class="en">model</span></label>
+<input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
+<div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
+
+<h2>③ 向量模型 <span class="tag">本地 ONNX 或外部 API</span></h2>
+<div class="hint">向量模型用于历史检索的语义路。本地不可用时可以接外部服务。</div>
+
+<div class="row">
+  <div>
+    <label for="e_provider">后端类型 <span class="en">provider</span></label>
+    <select id="e_provider" onchange="toggleEmb()">
+      <option value="local">local —— 本机 ONNX（离线，需 596MB 模型）</option>
+      <option value="remote">remote —— 外部 OpenAI 兼容 API</option>
+      <option value="auto">auto —— 优先本地，失败回退外部</option>
+    </select>
+    <div class="hint">local 完全离线；remote 无需本地模型但走网络</div>
+  </div>
+  <div>
+    <label for="e_dim">向量维度 <span class="en">dim</span></label>
+    <input id="e_dim" type="number" value="1024" min="0">
+    <div class="hint">local 固定 1024；remote 留 0 自动探测</div>
+  </div>
+</div>
+
+<label for="e_dir">本地模型目录 <span class="en">modelDir</span></label>
+<input id="e_dir" placeholder="留空 = 自动检测 GLASSBOX_HOME/models/...">
+<div class="hint">仅 local / auto 使用。可填绝对路径指向已有模型</div>
+
+<div id="embRemoteBox">
+  <label for="e_url">外部接口地址 <span class="en">url</span></label>
+  <input id="e_url" placeholder="http://10.168.3.123:31400/v1">
+  <div class="hint">OpenAI 兼容的 /v1/embeddings 端点，须以 /v1 结尾</div>
+
+  <div class="row">
+    <div>
+      <label for="e_sk">访问密钥 <span class="en">sk</span></label>
+      <input id="e_sk" placeholder="留空则不修改">
+      <div class="hint">外部服务的 API Key</div>
+    </div>
+    <div>
+      <label for="e_model">模型名称 <span class="en">model</span></label>
+      <input id="e_model" placeholder="text-embedding-3-small">
+      <div class="hint">如 Ollama 可用 nomic-embed-text</div>
+    </div>
+  </div>
+</div>
+
+<div id="embStatus" style="margin-top:10px"></div>
+<button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
+        onclick="probeEmb()">探测向量后端</button>
+
+<h2>③-b laya 决策模型 <span class="tag">自托管 CPU 版</span></h2>
+<div class="hint" style="border-left:2px solid #f0883e;padding-left:12px;margin-bottom:14px">
+  <b style="color:#f0883e">laya 与 OpenAI 协议不同</b>，它只做类型化决策，不做文本生成：
+  <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
+    <tr><td style="color:#58a6ff;width:80px;padding:2px 0">noul</td>
+        <td style="color:#8b949e">二分类概率（0-1）—— 门禁判断、是否命中</td></tr>
+    <tr><td style="color:#58a6ff;padding:2px 0">choice</td>
+        <td style="color:#8b949e">多选分类 —— 业务域识别、标签归类</td></tr>
+    <tr><td style="color:#58a6ff;padding:2px 0">score</td>
+        <td style="color:#8b949e">等级打分 —— 复杂度评估、优先级排序</td></tr>
+  </table>
+  <div style="margin-top:6px">
+    端点 <code>POST /v1/systemone</code>（批量：<code>/v1/systemone/batch</code>）。
+    <b style="color:#f0883e">不能填在「① 评分模型」位置</b>——那里要 OpenAI 兼容接口。
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="ly_url">服务地址 <span class="en">url</span></label>
+    <input id="ly_url" placeholder="http://10.168.3.123:58181">
+    <div class="hint">laya-serve 的地址，不含 /v1 后缀</div>
+  </div>
+  <div>
+    <label for="ly_fallback">备用地址 <span class="en">fallbackUrl</span></label>
+    <input id="ly_fallback" placeholder="（单节点留空）">
+    <div class="hint">主节点失败自动切换</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="ly_sk">访问密钥 <span class="en">sk</span></label>
+    <input id="ly_sk" placeholder="sk-test">
+    <div class="hint">Bearer 密钥，自托管通常不校验</div>
+  </div>
+  <div>
+    <label for="ly_timeout">超时秒数 <span class="en">timeoutSec</span></label>
+    <input id="ly_timeout" type="number" value="30" min="1">
+    <div class="hint">实测 138-721ms，30 秒足够</div>
+  </div>
+  <div>
+    <label for="ly_enabled">启用 <span class="en">enabled</span></label>
+    <select id="ly_enabled">
+      <option value="1">开启</option>
+      <option value="0">关闭</option>
+    </select>
+    <div class="hint">关闭后不使用 laya 决策</div>
+  </div>
+</div>
+
+<div id="lyStatus" style="margin-top:12px"></div>
+<button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
+        onclick="probeLaya()">探测服务状态</button>
+
+<h3 style="font-size:13px;color:#58a6ff;margin:22px 0 8px;
+    border-top:1px solid #21262d;padding-top:14px">
+  自托管部署配置 <span style="font-size:11px;color:#6e7681;font-weight:400">
+  ← 参数可改，命令自动生成</span></h3>
+
+<div class="hint">
+  公开仓库：<a href="https://github.com/aspnmy/laya-cpu-docker"
+     target="_blank" style="color:#58a6ff;text-decoration:none">
+     github.com/aspnmy/laya-cpu-docker ↗</a>
+  <br>CPU 版 laya-serve，模型权重已烘焙进镜像，开箱即用。
+</div>
+
+<div class="row" style="margin-top:12px">
+  <div style="flex:2">
+    <label for="dp_repo">仓库地址 <span class="en">repo</span></label>
+    <input id="dp_repo" value="https://github.com/aspnmy/laya-cpu-docker.git">
+    <div class="hint">git clone 的目标地址</div>
+  </div>
+  <div style="flex:1">
+    <label for="dp_dir">克隆目录 <span class="en">dir</span></label>
+    <input id="dp_dir" value="laya-cpu-docker">
+    <div class="hint">本地目录名</div>
+  </div>
+</div>
+
+<div class="row">
+  <div style="flex:2">
+    <label for="dp_image">镜像地址 <span class="en">image</span></label>
+    <input id="dp_image" value="ghcr.io/aspnmy/laya-cpu:0.4.31-165">
+    <div class="hint">权重已烘焙，约 2.3GB</div>
+  </div>
+  <div style="flex:1">
+    <label for="dp_port">暴露端口 <span class="en">port</span></label>
+    <input id="dp_port" type="number" value="58181" min="1" max="65535">
+    <div class="hint">宿主机映射端口</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="dp_maxloaded">最大常驻模型 <span class="en">LAYA_MAX_LOADED</span></label>
+    <input id="dp_maxloaded" type="number" value="3" min="1" max="8">
+    <div class="hint">3=全部常驻(快但吃内存)；1=按需加载(省内存但切换慢)</div>
+  </div>
+  <div>
+    <label for="dp_threads">CPU 线程数 <span class="en">LAYA_THREADS</span></label>
+    <input id="dp_threads" type="number" value="8" min="1" max="64">
+    <div class="hint">建议设为物理核数</div>
+  </div>
+  <div>
+    <label for="dp_mem">内存上限 <span class="en">memory limit</span></label>
+    <input id="dp_mem" value="8g" placeholder="8g">
+    <div class="hint">峰值 4-5GB，建议限 8GB 防 OOM</div>
+  </div>
+</div>
+
+<div class="row">
+  <div style="flex:2">
+    <label for="dp_mount">模型挂载路径 <span class="en">model mount</span></label>
+    <input id="dp_mount" placeholder="（留空 = 用镜像内嵌模型）">
+    <div class="hint">如需外部模型：填宿主机路径，如 /data/models/laya</div>
+  </div>
+  <div style="flex:1">
+    <label for="dp_models">加载模型 <span class="en">LAYA_MODELS</span></label>
+    <input id="dp_models" value="english,multilingual,typed-decisions">
+    <div class="hint">逗号分隔</div>
+  </div>
+</div>
+
+<div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
+  <button type="button" class="env-btn" style="padding:6px 14px"
+          onclick="genLayaCmd()">生成部署命令</button>
+  <button type="button" class="env-btn" style="padding:6px 14px;background:#21262d"
+          onclick="copyLayaCmd()">复制命令</button>
+  <button type="button" class="env-btn" style="padding:6px 14px;background:#21262d"
+          onclick="saveLayaDeploy()">保存部署参数</button>
+</div>
+
+<div id="layaCmd" style="display:none;margin-top:12px">
+  <div class="hint" style="margin-bottom:6px">
+    <b style="color:#3fb950">部署命令</b>（复制到终端执行）：
+  </div>
+  <pre id="layaCmdText" style="background:#010409;border:1px solid #21262d;
+    padding:12px;border-radius:4px;overflow-x:auto;font-size:11px;
+    color:#79c0ff;white-space:pre;margin:0"></pre>
+</div>
+
+<div class="hint" style="margin-top:14px;border-left:2px solid #30363d;padding-left:12px">
+  <b style="color:#8b949e">部署步骤</b><br>
+  1. 点「生成部署命令」→「复制命令」<br>
+  2. 在目标机器执行（需 Docker + docker compose）<br>
+  3. 启动约 240 秒预加载模型<br>
+  4. 回到上方「服务地址」填入 <code>http://目标IP:端口</code><br>
+  5. 点「探测服务状态」确认<br>
+  <br>
+  <b style="color:#8b949e">两种模型来源</b><br>
+  · <b>镜像内嵌</b>（默认）：模型烘焙进镜像层，2.3GB/副本，自包含好迁移<br>
+  · <b>只读挂载</b>：填「模型挂载路径」，全机共享一份，换模型只改宿主机文件<br>
+  <span style="color:#6e7681">实测两种方式 CPU 推理性能无差异（139ms），选型看工程属性。</span><br>
+  <br>
+  <b style="color:#8b949e">性能要点</b><br>
+  · 一次请求提交多个 question 最快（28ms/问 vs 单发 186ms/问）<br>
+  · 并发退化正常：1→16 并发吞吐 7.2→25.6 请求/秒<br>
+  · 偶发尖峰 500-1200ms 占 3-4%，是主机调度抖动
+</div>
+
+<h2>④ 系统提示词治理 <span class="badge">省 token + 保前缀缓存</span></h2>
+<div class="hint">客户端注入的 system 提示词实测可达 13 万单位，含大量品牌自述等无效内容。
+替换为固定提示词后，每轮前缀完全一致，工作模型前缀缓存命中率极高。</div>
+
+<label for="g_sysmode">治理模式 <span class="en">systemMode</span></label>
+<select id="g_sysmode" onchange="toggleSys()">
+  <option value="replace">replace —— 用固定提示词整体替换（推荐）</option>
+  <option value="extract">extract —— 只保留安全相关片段</option>
+  <option value="keep">keep —— 不处理，原样透传</option>
+</select>
+<div class="hint"><code>replace</code> 省 token 最多且缓存最好；<code>extract</code> 折中；<code>keep</code> 仅调试用</div>
+
+<label for="g_sysprompt">固定系统提示词 <span class="en">systemPrompt</span></label>
+<textarea id="g_sysprompt" rows="8" placeholder="留空则 replace 模式不生效。示例：&#10;You are a coding assistant.&#10;Follow the workspace conventions.&#10;Ask before destructive actions."></textarea>
+<div class="hint">此文本会替换客户端全部 system/developer 消息，直接决定工作模型行为</div>
+
+<label for="g_syskeep">extract 保留关键词 <span class="en">systemExtractKeep</span></label>
+<input id="g_syskeep" placeholder="approval,permission,sandbox,审批,权限,沙箱,安全">
+<div class="hint">仅 extract 模式生效：含这些词的 system 片段会保留</div>
+
+<h2>⑤ 历史治理模式 <span class="badge">决定 token 恒定 or 线性增长</span></h2>
+<div class="hint">端侧用户需求线性关联（实测 75-99.9% 复用）。
+<code>diff</code> 让 token 恒定；<code>full</code> 全量原文防幻觉但线性膨胀。</div>
+
+<label for="g_hmode">默认模式 <span class="en">historyMode</span></label>
+<select id="g_hmode" onchange="toggleHmode()">
+  <option value="diff">diff —— 索引表 + 增量（推荐）</option>
+  <option value="full">full —— 全量原文（防幻觉）</option>
+</select>
+<div class="hint"><code>diff</code> = user 消息全留 + assistant 压成索引行；<code>full</code> = 原样透传</div>
+
+<div class="row">
+  <div>
+    <label for="g_hauto">自动切换开关 <span class="en">historyAutoSwitch</span></label>
+    <select id="g_hauto">
+      <option value="1">开启 —— 按阈值自动选模式（推荐）</option>
+      <option value="0">关闭 —— 固定用上面的默认模式</option>
+    </select>
+    <div class="hint">开启后按历史 token 量自动决定用 diff 还是 full</div>
+  </div>
+  <div>
+    <label for="g_hthr">切换阈值 <span class="en">historyTokenThreshold</span></label>
+    <input id="g_hthr" type="number" value="20000" min="1000">
+    <div class="hint">低于此值用 full 保正确率，超过用 diff 压 token</div>
+  </div>
+  <div>
+    <label for="g_hkeep">保留最近条数 <span class="en">recentKeep</span></label>
+    <input id="g_hkeep" type="number" value="8" min="2" max="50">
+    <div class="hint">最近 N 条消息始终保留原文，不参与压缩</div>
+  </div>
+</div>
+<div class="hint">实测参考：20 轮历史约 7.5k token，50 轮约 19k，100 轮约 45k</div>
+
+<label for="g_hbiz">按业务主题覆盖 <span class="en">historyModeByBiz</span></label>
+<input id="g_hbiz" placeholder='{"编译":"full","数据库":"diff"}'>
+<div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin-top:6px">
+  <b style="color:#8b949e">格式</b>：JSON 对象，键值对形式 <code>{"关键词":"模式"}</code><br>
+  <b style="color:#8b949e">键</b>：任务文本中的关键词（不区分大小写，子串匹配）<br>
+  <b style="color:#8b949e">值</b>：只能是 <code>"full"</code> 或 <code>"diff"</code><br>
+  <b style="color:#8b949e">优先级</b>：最高，命中即覆盖自动切换与默认模式<br>
+  <b style="color:#8b949e">匹配规则</b>：按顺序遍历，<b>第一个命中的键</b>生效；都不命中则走自动切换<br>
+  <br>
+  <b style="color:#8b949e">示例</b>：<br>
+  <code>{"编译":"full","构建":"full","cargo":"full"}</code> — 编译类用全量原文防错<br>
+  <code>{"数据库":"diff","查询":"diff"}</code> — 查询类用 diff 省 token<br>
+  <code>{"编译":"full","数据库":"diff","测试":"full"}</code> — 混合配置<br>
+  <br>
+  <b style="color:#8b949e">留空</b>：填 <code>{}</code> 表示不启用主题覆盖，全部走自动切换<br>
+  <b style="color:#f0883e">注意</b>：JSON 必须用双引号，不能用单引号；保存时会校验格式
+</div>
+
+<h2>⑥ 其他治理参数</h2>
+
+<div class="row">
+  <div>
+    <label for="g_preset">业务场景 <span class="en">preset</span></label>
+    <select id="g_preset">
+      <option value="all">all —— 不按业务筛，只压 schema</option>
+      <option value="general">general —— 日常问答</option>
+      <option value="coding">coding —— 编程</option>
+      <option value="ops">ops —— 运维</option>
+      <option value="memory">memory —— 记忆/RAG</option>
+      <option value="reverse">reverse —— 逆向</option>
+    </select>
+    <div class="hint">按业务域预筛工具；<code>all</code> 最安全</div>
+  </div>
+  <div>
+    <label for="g_tools">工具治理 <span class="en">toolsMode</span></label>
+    <select id="g_tools">
+      <option value="summary">summary —— schema 压成字段名（推荐）</option>
+      <option value="off">off —— 原样透传</option>
+    </select>
+    <div class="hint">实测压缩零风险，省 60%</div>
+  </div>
+  <div>
+    <label for="g_prompt">提示词治理 <span class="en">promptMode</span></label>
+    <select id="g_prompt">
+      <option value="clean">clean —— 去重+剥离空行（推荐）</option>
+      <option value="off">off —— 原样透传</option>
+    </select>
+    <div class="hint">清理重复消息与冗余空行</div>
+  </div>
+  <div>
+    <label for="g_ttl">评分缓存时长 <span class="en">cacheTtlSec</span></label>
+    <input id="g_ttl" type="number" value="3600" min="60">
+    <div class="hint">单位秒；评分结果缓存，避免重试时重算</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="g_henable">历史量化开关 <span class="en">historyEnabled</span></label>
+    <select id="g_henable">
+      <option value="1">开启 —— 正常量化</option>
+      <option value="0">关闭 —— 不做量化</option>
+    </select>
+    <div class="hint">关闭后历史不做入库与索引</div>
+  </div>
+  <div>
+    <label for="g_hmin">量化最小体积 <span class="en">historyMinUnits</span></label>
+    <input id="g_hmin" type="number" value="8000" min="0">
+    <div class="hint">历史总单位低于此不做量化（索引可能更大）</div>
+  </div>
+  <div>
+    <label for="g_dttl">原始记录空闲过期 <span class="en">ttlSec</span></label>
+    <input id="g_dttl" type="number" value="604800" min="600">
+    <div class="hint">
+      单位秒；每次被访问就重置计时<br>
+      <b style="color:#3fb950">默认 604800 = 7 天</b>
+    </div>
+  </div>
+  <div>
+    <label for="g_dmax">原始记录绝对上限 <span class="en">maxLifetimeSec</span></label>
+    <input id="g_dmax" type="number" value="2592000" min="3600">
+    <div class="hint">
+      单位秒；从创建起算，不可延长<br>
+      <b style="color:#3fb950">默认 2592000 = 30 天</b>
+    </div>
+  </div>
+</div>
+
+<div class="hint" style="border-left:2px solid #1f6feb;padding-left:12px;margin-top:10px">
+  <b style="color:#58a6ff">TTL 只作用于原始记录，不影响整理产物</b>
+  <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
+    <tr>
+      <td style="color:#8b949e;width:110px;padding:3px 0">原始记录</td>
+      <td style="color:#8b949e">records_v2 / vectors_v2 —— 受 TTL 约束，
+        空闲超时或达绝对上限后清理</td>
+    </tr>
+    <tr>
+      <td style="color:#3fb950;padding:3px 0">整理产物</td>
+      <td style="color:#8b949e">rag_groups / rag_topics ——
+        <b style="color:#3fb950">永久保留</b>，没有 TTL 字段</td>
+    </tr>
+  </table>
+  <div style="margin-top:6px">
+    所以「整理」是知识固化动作：把会过期的原始记录提炼成不过期的方法论。
+    原始记录到期被清后，整理产物仍在，只是无法再凭 hash 回取原文。
+  </div>
+</div>
+
+<button onclick="save()">保存配置</button>
+<div id="msg"></div>
+
+
+</div>
+
+<div id="paneRag" class="tab-pane">
+<h2>RAG 数据浏览与人工打分 <span class="tag">修正评分体系</span></h2>
+<div class="hint" style="border-left:2px solid #1f6feb;padding-left:12px">
+  <b style="color:#58a6ff">评分标准</b>：内容越接近方法论，分值越高；内容越无知识性，分值越低。
+  <table style="width:100%;margin-top:8px;font-size:11px;border-collapse:collapse">
+    <tr><td style="color:#3fb950;width:70px;padding:2px 0">90-100</td>
+        <td style="color:#8b949e">可复用的方法论 —— 原理机制、结论、关键参数、踩过的坑、设计决策</td></tr>
+    <tr><td style="color:#7ee787;padding:2px 0">70-89</td>
+        <td style="color:#8b949e">有价值的经验 —— 实测数据、方案对比、问题定位过程</td></tr>
+    <tr><td style="color:#d29922;padding:2px 0">40-69</td>
+        <td style="color:#8b949e">过程性内容 —— 操作步骤、中间状态、临时结论</td></tr>
+    <tr><td style="color:#f0883e;padding:2px 0">10-39</td>
+        <td style="color:#8b949e">低价值 —— 寒暄、确认、无关闲聊、重复啰嗦</td></tr>
+    <tr><td style="color:#f85149;padding:2px 0">0-9</td>
+        <td style="color:#8b949e">无知识性 —— 纯报错堆栈、空泛表述、无法理解的内容</td></tr>
+  </table>
+  <div style="margin-top:8px">
+    评分存在 <code>human_score</code> 字段，整理工具会读：
+    高分内容优先提炼进方法论，低分内容可被合并或清理。
+    可以人工逐条评分，也可以用下方按钮让评分模型批量打分。
+  </div>
+</div>
+
+<div id="ragStats"></div>
+
+<div id="autoScoreBar">
+  <div class="row2">
+    <div>
+      <label for="asLimit">评分范围 <span class="en">limit</span></label>
+      <select id="asLimit">
+        <option value="20">前 20 条（快速试跑）</option>
+        <option value="50">前 50 条</option>
+        <option value="100">前 100 条</option>
+        <option value="0" selected>全部（按体积降序）</option>
+      </select>
+      <div class="hint">按记录体积从大到小评，大内容通常信息密度更高</div>
+    </div>
+    <div>
+      <label for="asRescore">已评过的 <span class="en">rescore</span></label>
+      <select id="asRescore">
+        <option value="0" selected>跳过（只评未评分的）</option>
+        <option value="1">重新评分（覆盖已有分数）</option>
+      </select>
+      <div class="hint">人工评分也会被覆盖，慎用</div>
+    </div>
+    <div style="display:flex;align-items:flex-end;gap:6px">
+      <button class="env-btn" style="background:#21262d" onclick="runAutoScore(true)">预览5条</button>
+      <button class="env-btn" onclick="runAutoScore(false)">调模型批量打分</button>
+    </div>
+  </div>
+  <div class="hint" style="margin-top:8px">
+    调用「① 评分模型」给每条记录按方法论价值打分。
+    模型打分结果标注 <code>[auto]</code> 前缀，与人工评分区分。
+  </div>
+  <div id="asStatus"></div>
+</div>
+
+<div id="cleanBar">
+  <div class="row2">
+    <div>
+      <label for="clnLevel">清理档位 <span class="en">level</span></label>
+      <select id="clnLevel">
+        <option value="noise">noise —— 只清噪音（框架注入/空内容）</option>
+        <option value="log" selected>log —— 清噪音+操作日志（推荐）</option>
+        <option value="all">all —— 只留知识（最激进）</option>
+      </select>
+    </div>
+    <div>
+      <label for="clnScore">或按评分清理 <span class="en">byScore</span></label>
+      <select id="clnScore">
+        <option value="">不按评分</option>
+        <option value="0">评分 = 0</option>
+        <option value="20">评分 ≤ 20</option>
+        <option value="40">评分 ≤ 40</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:flex-end;gap:6px">
+      <button class="env-btn" style="background:#21262d" onclick="runClean(true)">预览</button>
+      <button class="env-btn" style="background:#8b2c2c" onclick="runClean(false)">执行清理</button>
+    </div>
+  </div>
+  <div class="hint" style="margin-top:8px">
+    <b>RAG 是有价值的方法论库，不是会话垃圾场。</b>
+    知识 = 用户需求 + 助手结论；日志 = 操作记录 + 命令输出；噪音 = 框架注入。
+    清理前会自动跳过 config/decision/reference 类型与人工高分记录。
+  </div>
+  <div id="clnStatus"></div>
+</div>
+
+<div id="ragFilters">
+  <div><label for="rfKind">会话</label><select id="rfSession" onchange="loadRag(0)"></select></div>
+  <div><label for="rfKind">类型</label><select id="rfKind" onchange="loadRag(0)">
+    <option value="">全部</option><option value="user">用户</option>
+    <option value="assistant">助手</option><option value="tool_call">工具调用</option>
+    <option value="tool_result">工具结果</option></select></div>
+  <div><label for="rfOrder">评分状态</label><select id="rfScored" onchange="loadRag(0)">
+    <option value="">全部</option><option value="0">未评</option>
+    <option value="1">已评</option></select></div>
+  <div><label for="rfOrder">排序</label><select id="rfOrder" onchange="loadRag(0)">
+    <option value="seq">时间序</option><option value="units">体积降序</option>
+    <option value="score">评分降序</option></select></div>
+  <div class="wide"><label for="rfQ">搜索</label>
+    <input id="rfQ" placeholder="摘要或正文关键词"></div>
+  <div><button class="env-btn" onclick="loadRag(0)">查询</button></div>
+</div>
+
+<div id="ragList"><div class="hint">加载中…</div></div>
+<div id="ragPager" style="text-align:center;margin:14px 0"></div>
+
+<h2>整理结果 <span class="tag">分组摘要与主题方法论</span></h2>
+<div class="hint">整理 = 把原始记录按业务主题分组、去重、提炼成摘要与方法论。
+不是简单压缩：原始记录完整保留，摘要与方法论作为上层沉淀。</div>
+
+<div id="consolBar">
+  <div class="row2">
+    <div>
+      <label for="clMode">提炼方式 <span class="en">mode</span></label>
+      <select id="clMode">
+        <option value="rule">规则提炼 —— 快速（几秒），罗列要点</option>
+        <option value="llm">模型提炼 —— 较慢（数分钟/百组），归纳结论</option>
+      </select>
+    </div>
+    <div>
+      <label for="clScope">范围 <span class="en">scope</span></label>
+      <select id="clScope">
+        <option value="">全部会话</option>
+      </select>
+    </div>
+    <div style="display:flex;align-items:flex-end">
+      <button class="env-btn" id="clBtn" onclick="runConsolidate()">开始整理</button>
+    </div>
+  </div>
+  <div id="clStatus"></div>
+</div>
+
+<div id="ragTopics"><div class="hint">加载中…</div></div>
+</div>
+
+<div id="paneCost" class="tab-pane">
+<h2>成本对比 <span class="tag">透明盒核心视图</span></h2>
+<div class="hint">按业务主题统计每次请求的提示词体积：治理前 → 治理后 → 节省比例。
+数据来自真实请求，不是估算值。</div>
+
+<div id="costSection">
+  <div class="hint">正在加载成本数据…</div>
+</div>
+
+
+</div>
+
+<!-- 重启确认弹窗 -->
+<div id="restartDlg">
+  <div id="restartBox">
+    <h3>⚠ 需要重启代理</h3>
+    <p>监听地址或端口已变更，端口绑定在启动时完成，<b>必须重启才能生效</b>。</p>
+    <div id="restartReason"></div>
+    <p>重启后配置面板地址将变为：<br>
+      <code id="restartTarget"></code></p>
+    <p style="font-size:12px;color:#6e7681">
+      重启期间代理会短暂中断（约 2 秒）。正在进行的请求可能失败。</p>
+    <div id="restartStatus"></div>
+    <div class="restartBtns">
+      <button class="btn-cancel" onclick="closeRestartDialog()">稍后手动重启</button>
+      <button id="restartBtn" onclick="doRestart()">确认重启</button>
+    </div>
+  </div>
+</div>
+
+  <script src="/admin/static/admin.js"></script>
+</body></html>
