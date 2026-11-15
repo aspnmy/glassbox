@@ -3468,22 +3468,21 @@ function renderRagList(d){
     html += '<div class="rec-btns">';
     html += '<span style="font-size:11px;color:#6e7681;margin-right:4px">'
          +  '人工评分</span>';
+    // 用 data-* 携带参数，事件靠委托（避免引号拼接地狱）
+    const dattr = ' data-sid="' + esc(sid) + '" data-hash="' + esc(h) + '"';
     [100, 80, 60, 40, 20, 0].forEach(v => {
       const on = (sc === v) ? ' on' : '';
-      html += '<button class="score-btn' + on + '" '
-           +  'onclick="scoreRec(' + Q + esc(sid) + Q + ',' + Q + h + Q + ',' + v + ')">'
-           +  v + '</button>';
+      html += '<button class="score-btn' + on + '" data-score="' + v + '"'
+           +  dattr + '>' + v + '</button>';
     });
     if(sc !== null && sc !== undefined){
-      html += '<button class="score-btn clear" '
-           +  'onclick="scoreRec(' + Q + esc(sid) + Q + ',' + Q + h + Q + ',null)">'
-           +  '清除</button>';
+      html += '<button class="score-btn clear" data-score="null"'
+           +  dattr + '>清除</button>';
       html += '<span class="score-cur">当前 ' + sc + '</span>';
     }
     // 查看原文
-    html += '<button class="score-btn" style="margin-left:auto" '
-         +  'onclick="viewBody(' + Q + esc(sid) + Q + ',' + Q + h + Q + ')">'
-         +  '看原文</button>';
+    html += '<button class="score-btn view-body" style="margin-left:auto"'
+         +  dattr + '>看原文</button>';
     html += '</div>';
     html += '</div>';
   });
@@ -3515,18 +3514,52 @@ function esc(s){
 }
 
 
+// 事件委托：列表内所有含 data-hash 的按钮
+document.addEventListener('click', function(ev){
+  const btn = ev.target.closest('button[data-hash]');
+  if(!btn) return;
+
+  const sid = btn.getAttribute('data-sid') || '';
+  const hash = btn.getAttribute('data-hash') || '';
+
+  // 看原文
+  if(btn.classList.contains('view-body')){
+    ev.preventDefault();
+    viewBody(sid, hash);
+    return;
+  }
+
+  // 评分
+  const sv = btn.getAttribute('data-score');
+  if(sv === null) return;
+  ev.preventDefault();
+  const score = (sv === 'null') ? null : parseInt(sv, 10);
+  scoreRec(sid, hash, score);
+});
+
 async function scoreRec(session, hash, score){
+  if(!session || !hash){
+    console.warn('scoreRec 参数缺失', {session, hash, score});
+    return;
+  }
   try{
     const r = await fetch('/admin/rag/score', {
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({session, hash, score})
+      body: JSON.stringify({session: session, hash: hash, score: score})
     });
+    if(!r.ok){
+      const txt = await r.text();
+      console.warn('评分接口返回', r.status, txt.slice(0, 200));
+      return;
+    }
     const d = await r.json();
     if(d.ok){
       renderRagStats(d.stats);
-      loadRag();   // 刷新列表显示新评分
+      loadRag(RAG_OFFSET);   // 保持当前页，不跳回第一页
     }
-  }catch(e){ alert('评分失败: ' + e.message); }
+  }catch(e){
+    console.warn('评分请求失败', e.message);
+  }
 }
 
 async function viewBody(session, hash){
