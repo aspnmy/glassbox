@@ -174,7 +174,7 @@ CORE_TOOLS = [
 
 
 def tool_names():
-    return [t['function']['name'] for t in CORE_TOOLS]
+    return [t['function']['name'] for t in _all_tools()]
 
 
 def is_core_tool(name):
@@ -187,6 +187,25 @@ def schema_hash(tool):
     fn = tool.get('function') if isinstance(tool, dict) else {}
     payload = json.dumps(fn, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(payload.encode('utf-8', 'replace')).hexdigest()[:16]
+
+
+def _all_tools():
+    """全部可注入工具：内置 rag_* + 真实执行 fs_*/exec。
+
+    fs_* 与 exec 会经 core.permissions 检查权限模式，
+    普通模式限工作区，专家模式全系统。
+    """
+    out = list(CORE_TOOLS)
+    try:
+        from server import fs_tools
+        out.extend(fs_tools.TOOLS)
+    except ImportError:
+        try:
+            import fs_tools
+            out.extend(fs_tools.TOOLS)
+        except ImportError:
+            pass
+    return out
 
 
 def merge_into(tools, existing_names=None):
@@ -212,7 +231,7 @@ def merge_into(tools, existing_names=None):
 
     merged = list(tools or [])
     added = 0
-    for ct in CORE_TOOLS:
+    for ct in _all_tools():
         n = ct['function']['name']
         if n in names:
             continue
@@ -234,6 +253,17 @@ def execute(name, args, session_id, db_path=None):
     from rag import search as RG
 
     args = args if isinstance(args, dict) else {}
+
+    # 真实执行工具（fs_* / exec）走 fs_tools，权限检查在内
+    try:
+        from server import fs_tools as FS
+    except ImportError:
+        try:
+            import fs_tools as FS
+        except ImportError:
+            FS = None
+    if FS and FS.is_fs_tool(name):
+        return FS.run(name, args), True
 
     conn = RS.connect(db_path)
     try:
@@ -319,7 +349,7 @@ if __name__ == '__main__':
         except Exception:
             pass
     print('本组件核心工具:')
-    for t in CORE_TOOLS:
+    for t in _all_tools():
         fn = t['function']
         print(f"  {fn['name']:<14} {schema_hash(t)}  {fn['description'][:50]}...")
     print()

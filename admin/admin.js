@@ -1,4 +1,128 @@
 
+// ══════════ 权限模式 ══════════
+var PM_DATA = null;
+
+async function loadPermissions(){
+  try{
+    var r = await fetch('/admin/permissions');
+    var d = await r.json();
+    if(d.error) return;
+    PM_DATA = d;
+
+    var sel = $('pm_mode');
+    if(sel) sel.value = d.current || 'normal';
+
+    var ws = $('pm_ws');
+    if(ws) ws.textContent = d.workspace || '—';
+
+    var hint = $('pm_hint');
+    if(hint){
+      if(d.current === 'expert'){
+        hint.innerHTML = '<span style="color:var(--warn)">'
+          + '\u26a0 \u5168\u7cfb\u7edf\u6743\u9650\uff0c'
+          + '\u53ef\u8bfb\u5199\u4efb\u610f\u8def\u5f84</span>';
+      } else {
+        hint.innerHTML = '<span style="color:var(--ok)">'
+          + '\u2713 \u9650\u5de5\u4f5c\u533a\uff0c'
+          + '\u5b89\u5168\u9ed8\u8ba4</span>';
+      }
+    }
+
+    renderMatrix(d);
+  }catch(e){}
+}
+
+function renderMatrix(d){
+  var box = $('pm_matrix');
+  if(!box) return;
+
+  var cur = d.current;
+  var items = [
+    ['read_workspace', '\u8bfb\u5de5\u4f5c\u533a'],
+    ['write_workspace', '\u5199\u5de5\u4f5c\u533a'],
+    ['read_system', '\u8bfb\u7cfb\u7edf\u4efb\u610f\u8def\u5f84'],
+    ['write_system', '\u5199\u7cfb\u7edf\u4efb\u610f\u8def\u5f84'],
+    ['delete', '\u5220\u9664\u6587\u4ef6'],
+    ['exec_ws', '\u5de5\u4f5c\u533a\u5185\u6267\u884c\u547d\u4ee4'],
+    ['exec_any', '\u4efb\u610f\u76ee\u5f55\u6267\u884c'],
+    ['install', '\u5b89\u88c5\u4f9d\u8d56'],
+    ['network', '\u8054\u7f51']
+  ];
+
+  function val(cfg, key){
+    var a = cfg.allowed || {};
+    var m = {
+      read_workspace: true,
+      write_workspace: true,
+      read_system: a.readSystem,
+      write_system: a.writeSystem,
+      delete: a.delete,
+      exec_ws: a.execInWorkspace,
+      exec_any: a.execAnywhere,
+      install: a.installPackages,
+      network: a.network
+    };
+    return !!m[key];
+  }
+
+  var html = '<table style="width:100%;font-size:11px;'
+    + 'border-collapse:collapse">';
+  html += '<tr style="color:var(--fg-dim)">'
+    + '<td style="padding:5px 8px;border-bottom:1px solid var(--border-soft);'
+    + 'width:44%">\u80fd\u529b</td>'
+    + '<td style="padding:5px 8px;border-bottom:1px solid var(--border-soft);'
+    + 'text-align:center">\u666e\u901a\u6a21\u5f0f'
+    + (cur === 'normal' ? ' <span style="color:var(--ok)">\u25c0</span>' : '')
+    + '</td>'
+    + '<td style="padding:5px 8px;border-bottom:1px solid var(--border-soft);'
+    + 'text-align:center">\u4e13\u5bb6\u6a21\u5f0f'
+    + (cur === 'expert' ? ' <span style="color:var(--ok)">\u25c0</span>' : '')
+    + '</td></tr>';
+
+  items.forEach(function(it){
+    var k = it[0], label = it[1];
+    var n = val(d.normal, k);
+    var e = val(d.expert, k);
+    var hl = cur === 'normal';
+    function cell(on, isCur){
+      var c = on ? 'var(--ok)' : 'var(--fg-dark)';
+      var t = on ? '\u2713' : '\u2014';
+      var bg = (isCur ? 'background:var(--border-soft);' : '');
+      return '<td style="padding:5px 8px;text-align:center;' + bg
+        + 'color:' + c + ';font-size:13px">' + t + '</td>';
+    }
+    html += '<tr>'
+      + '<td style="padding:5px 8px;color:var(--fg-mute)">' + label + '</td>'
+      + cell(n, cur === 'normal')
+      + cell(e, cur === 'expert')
+      + '</tr>';
+  });
+  html += '</table>';
+  box.innerHTML = html;
+}
+
+async function onPermissionModeChange(){
+  var v = $('pm_mode').value;
+  if(v === 'expert'){
+    if(!confirm('\u5207\u6362\u5230\u4e13\u5bb6\u6a21\u5f0f\uff1f\n\n'
+      + '\u5de5\u5177\u5c06\u83b7\u5f97\u5168\u7cfb\u7edf\u8bfb\u5199\u3001'
+      + '\u5220\u9664\u3001\u5b89\u88c5\u4f9d\u8d56\u7684\u80fd\u529b\u3002\n'
+      + '\u7cfb\u7edf\u5173\u952e\u8def\u5f84\u4e0e\u9ad8\u5371\u547d\u4ee4'
+      + '\u4ecd\u4f1a\u62e6\u622a\u3002\n\n\u786e\u5b9a\uff1f')) {
+      $('pm_mode').value = 'normal';
+      return;
+    }
+  }
+  try{
+    var r = await fetch('/admin/config', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({governance:{permissionMode:v}})
+    });
+    var d = await r.json();
+    if(d.ok){ await loadPermissions(); }
+  }catch(e){}
+}
+
 // ══════════ 运行环境 ══════════
 var RT_CACHE = null;
 
@@ -715,6 +839,7 @@ async function loadRagTopics(){
 function switchTab(name){
   if(name === 'runtime') setTimeout(loadRuntime, 60);
   if(name === 'chat') setTimeout(chatLoad, 60);
+  if(name === 'permissions') setTimeout(loadPermissions, 60);
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === name);
   });

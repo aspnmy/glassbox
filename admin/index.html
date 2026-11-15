@@ -30,6 +30,7 @@
     <button class="side-item" data-tab="cost" onclick="switchTab('cost')" title="成本对比"><span class="si-icon">📊</span><span class="si-label">成本对比</span><span class="cnt" id="costCnt" style="display:none">0</span></button>
     <button class="side-item" data-tab="rag" onclick="switchTab('rag')" title="RAG 数据"><span class="si-icon">🗂</span><span class="si-label">RAG 数据</span></button>
     <button class="side-item" data-tab="runtime" onclick="switchTab('runtime')" title="运行环境"><span class="si-icon">🖥</span><span class="si-label">运行环境</span></button>
+    <button class="side-item" data-tab="permissions" onclick="switchTab('permissions')" title="权限模式"><span class="si-icon">🔐</span><span class="si-label">权限模式</span></button>
   </nav>
   <div id="sideFoot">
     <button class="side-item" onclick="toggleTheme()" title="切换明暗主题">
@@ -695,6 +696,48 @@
     然后运行 <code>vm/provision.sh</code> 自动装 Docker + JupyterLab。<br>
     详细步骤见 <code>vm/README.md</code>。
   </div>
+</div>
+
+<h2>⑧ 权限模式 <span class="tag">工作区 / 全系统</span></h2>
+<div class="hint" style="border-left:2px solid var(--warn);padding-left:12px">
+  <b>这不是商业产品的两档套餐</b>，而是把「给外部客户端用」和
+  「自己给自己写项目」分开。<br>
+  商业客户端的商业模式是消耗越多收入越高，所以它们不做压缩、不做治理；
+  GlassBox 的价值恰恰相反 —— <b>把该省的 token 全省下来</b>。
+</div>
+
+<div class="row">
+  <div>
+    <label for="pm_mode">权限模式 <span class="en">permissionMode</span></label>
+    <select id="pm_mode" onchange="onPermissionModeChange()">
+      <option value="normal">普通模式 — 工作区完全权限（推荐日常）</option>
+      <option value="expert">专家模式 — 全系统完全权限（自己开发用）</option>
+    </select>
+    <div class="hint" id="pm_hint">切换后 fs_* / exec 工具的可用范围立即变化</div>
+  </div>
+  <div>
+    <label>工作区</label>
+    <div id="pm_ws" style="font-size:11px;padding:7px 0;
+         color:var(--fg-dim);font-family:ui-monospace,monospace;
+         word-break:break-all">—</div>
+  </div>
+</div>
+
+<div style="margin-top:14px">
+  <div class="hint" style="margin-bottom:8px">
+    <b style="color:var(--accent)">能力对比</b>（当前模式高亮）
+  </div>
+  <div id="pm_matrix"></div>
+</div>
+
+<div class="hint" style="margin-top:14px;border-left:2px solid var(--border);
+     padding-left:12px">
+  <b style="color:var(--fg-mute)">安全边界</b><br>
+  专家模式也不是"关掉所有检查"：<br>
+  · 系统关键路径仍拦截（Windows/Program Files、/etc/passwd、/boot 等）<br>
+  · 高危命令仍拦截（rm -rf /、mkfs、dd of=/dev/sdX、format 等）<br>
+  · 工作区根目录不可删除<br>
+  · 每次工具调用都记审计日志
 </div>
 
 <h2>RAG 数据浏览与人工打分 <span class="tag">修正评分体系</span></h2>

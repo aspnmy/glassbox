@@ -1031,6 +1031,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/permissions':
+            self.handle_permissions()
         elif p == '/admin/runtime':
             self.handle_runtime(None, None)
         elif p == '/admin/deps':
@@ -1149,6 +1151,13 @@ class Handler(BaseHTTPRequestHandler):
         cost_sys1 = split_units(messages)[0]
 
         task = user_text_of(messages)
+
+        # ── 权限模式（影响 fs_* / exec 工具的可用范围）──
+        try:
+            from core import permissions as PERM
+            _pmode = PERM.current(cfg)
+        except Exception:
+            _pmode = 'normal'
 
         # ── 会话标识 + 历史量化（会话隔离）──
         # 优先客户端显式传的 ID，其次客户端标识，最后指纹推断
@@ -1454,6 +1463,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200 if r['ok'] else 500, r)
             else:
                 self.send_json(200, DEPS.describe())
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 权限模式 ──
+    def handle_permissions(self):
+        """GET /admin/permissions —— 返回两种模式的权限矩阵。"""
+        try:
+            from core import permissions as PERM
+            cur = PERM.current()
+            self.send_json(200, {
+                'current': cur,
+                'normal': PERM.describe(PERM.MODE_NORMAL),
+                'expert': PERM.describe(PERM.MODE_EXPERT),
+                'workspace': PERM.workspace(),
+            })
         except Exception as e:
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
