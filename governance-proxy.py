@@ -3352,25 +3352,29 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <div class="hint">
   laya 是类型化决策模型（不是文本生成）：二分类 noul / 多选 choice / 等级 score。
   适合做门禁判断、业务分类、复杂度评估。协议与 OpenAI 不同，走 <code>POST /v1/systemone</code>。
+  <br><br>
+  <b style="color:#8b949e">当前部署</b>：单节点
+  <code>10.168.3.123:58181</code>（镜像内嵌模型，CPU 模式，延迟 ~140ms）。
+  备用节点已下线，无需配置。
 </div>
 
 <div class="row">
   <div>
     <label for="ly_url">主节点地址 <span class="en">url</span></label>
-    <input id="ly_url" placeholder="http://127.0.0.1:8000">
+    <input id="ly_url" placeholder="http://10.168.3.123:58181">
     <div class="hint">默认端口 8000，容器内 laya-serve 监听此处</div>
   </div>
   <div>
     <label for="ly_fallback">备用节点 <span class="en">fallbackUrl</span></label>
-    <input id="ly_fallback" placeholder="http://10.168.3.165:58181">
-    <div class="hint">主节点失败时自动切换，可留空</div>
+    <input id="ly_fallback" placeholder="（单节点部署留空即可）">
+    <div class="hint">主节点失败时的备用地址。单节点部署可留空</div>
   </div>
 </div>
 
 <div class="row">
   <div>
     <label for="ly_sk">访问密钥 <span class="en">sk</span></label>
-    <input id="ly_sk" placeholder="sk-laya（自托管可随意）">
+    <input id="ly_sk" placeholder="sk-test">
     <div class="hint">laya-serve 的 Bearer 校验，自托管通常不校验</div>
   </div>
   <div>
@@ -3421,6 +3425,43 @@ HF_HUB_OFFLINE=1</pre>
 python laya_client.py --noul "帮我改一下 py 项目"
 python laya_client.py --choice "查数据库表结构" --labels "编程,数据库,文档"
 python laya_client.py --score "逆向 APK" --levels "简单,中等,复杂"</pre>
+
+    <b style="color:#8b949e">⑥ 两种打包方式（实测性能无差异）</b>
+    <table style="width:100%;margin-top:6px;font-size:11px;border-collapse:collapse">
+      <tr style="color:#6e7681">
+        <td style="padding:3px 6px;border-bottom:1px solid #21262d">维度</td>
+        <td style="padding:3px 6px;border-bottom:1px solid #21262d">镜像内嵌</td>
+        <td style="padding:3px 6px;border-bottom:1px solid #21262d">只读挂载</td>
+      </tr>
+      <tr><td style="padding:3px 6px">模型存储</td>
+          <td style="padding:3px 6px">每副本一份 2.3GB</td>
+          <td style="padding:3px 6px">全机一份</td></tr>
+      <tr><td style="padding:3px 6px">换模型</td>
+          <td style="padding:3px 6px">重建镜像</td>
+          <td style="padding:3px 6px">换宿主机文件</td></tr>
+      <tr><td style="padding:3px 6px">迁移部署</td>
+          <td style="padding:3px 6px;color:#3fb950">镜像自包含</td>
+          <td style="padding:3px 6px;color:#f0883e">需同步模型目录</td></tr>
+      <tr><td style="padding:3px 6px">多容器共享</td>
+          <td style="padding:3px 6px;color:#f0883e">各自占空间</td>
+          <td style="padding:3px 6px;color:#3fb950">共享页缓存</td></tr>
+      <tr><td style="padding:3px 6px">依赖宿主机</td>
+          <td style="padding:3px 6px;color:#3fb950">否</td>
+          <td style="padding:3px 6px;color:#f0883e">是</td></tr>
+    </table>
+    <div style="margin-top:6px;color:#6e7681">
+      实测两者 CPU 推理性能无差异（中位 139ms vs 139ms），
+      overlayfs 与 bind mount 的读差异只在冷启动。
+      <b style="color:#58a6ff">选型看工程属性，不是性能。</b>
+    </div>
+    <br>
+
+    <b style="color:#8b949e">⑦ 当前选择</b><br>
+    使用 <b>镜像内嵌 + 单节点</b>（<code>10.168.3.123:58181</code>）：<br>
+    · 镜像自包含，迁移不依赖宿主机模型目录<br>
+    · 单节点足够：实测两节点同机同 CPU，无法互补<br>
+    · 并发退化曲线正常：1→16 并发吞吐 7.2→25.6 请求/秒<br>
+    · 最优调用方式是<b>一次请求提交多个 question</b>（28ms/问，比单发 186ms/问 快 6.6 倍）<br><br>
 
     <b style="color:#f0883e">注意</b>：laya 协议非 OpenAI 兼容，
     不能用「① 评分模型」的位置填。它只做类型化决策，不做文本生成。

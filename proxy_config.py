@@ -91,10 +91,12 @@ DEFAULTS = {
         'ragMinRecords': 3,
         # ── laya 决策模型（自托管 CPU，协议非 OpenAI）──
         'laya': {
-            'enabled': False,
-            'url': 'http://127.0.0.1:8000',
+            # 单节点部署：镜像内嵌模型，CPU 模式
+            # 同机两节点实测无法互补（共用 CPU），故只用一个
+            'enabled': True,
+            'url': 'http://10.168.3.123:58181',
             'fallbackUrl': '',
-            'sk': 'sk-laya',
+            'sk': 'sk-test',
             'timeoutSec': 30,
         },
         'maxUserChars': 12000,
