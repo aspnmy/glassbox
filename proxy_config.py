@@ -73,6 +73,12 @@ DEFAULTS = {
             '审批', '权限', '沙箱', '安全', '工具',
         ],
         'cacheTtlSec': 3600,
+        # 工具数 ≤ 此值时跳过评分直接保留（1 个工具评分要 6.4 秒，无意义）
+        'minScoreCount': 4,
+        # 评分把工具全剔除时的兜底保留数
+        'minKeepTools': 3,
+        # 会话历史少于此条数时不注入 rag 工具（避免模型空转）
+        'ragMinRecords': 3,
         'maxUserChars': 12000,
         'maxToolDesc': 180,
         'audit': True,

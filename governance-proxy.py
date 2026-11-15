@@ -250,33 +250,52 @@ def session_fingerprint(messages):
     实测教训：早先用「system + 首条 user」导致同会话的两轮被判成
     两个不同会话，存进去的历史查不到。
 
-    依据：
-      · 第一条 system 的稳定骨架（去掉时间戳/uuid/动态上下文）
-      · 若没有 system，退化为 "anon"（所有无 system 请求共用一个库）
+    依据（两段拼接）：
+      · system 稳定骨架   —— 区分不同客户端/工作区
+      · 首条 user 稳定骨架 —— 区分同一客户端的多个会话
+
+    **为什么必须带首条 user**：
+      实测所有 DSH 会话的 system 提示词骨架完全相同，
+      只用 system 会让所有会话共用一个指纹，数据互相污染
+      （曾出现测试数据与真实会话混在同一 session_id 下）。
+
+    稳定性保证：
+      · 首条 user 只在会话建立时出现一次，后续轮次都在历史里，
+        所以同一会话每轮算出来的值一致。
+      · _stable() 去掉时间戳/uuid，避免动态内容影响。
     """
     if not isinstance(messages, list):
         return 'anon'
 
     sys_part = ''
+    first_user = ''
     for m in messages:
         if not isinstance(m, dict):
             continue
-        if m.get('role') != 'system':
-            continue
+        role = m.get('role')
         c = m.get('content')
         text = c if isinstance(c, str) else ''
         if not text and isinstance(c, list):
             text = ' '.join(p.get('text', '') for p in c
                             if isinstance(p, dict) and p.get('text'))
-        if text:
-            sys_part = _stable(text)[:3000]
+        if not text:
+            continue
+        if role in ('system', 'developer') and not sys_part:
+            sys_part = _stable(text)[:2000]
+        elif role == 'user' and not first_user:
+            # 跳过内部请求（标题生成等），它们不是会话的真正起点
+            hit, _ = detect_internal(text)
+            if not hit:
+                first_user = _stable(text)[:200]
+        if sys_part and first_user:
             break
 
-    if not sys_part:
+    if not sys_part and not first_user:
         return 'anon'
 
+    raw = sys_part + '||' + first_user
     return 'fp-' + hashlib.sha256(
-        sys_part.encode('utf-8', 'replace')).hexdigest()[:16]
+        raw.encode('utf-8', 'replace')).hexdigest()[:16]
 
 
 # ── 用户任务提取 ─────────────────────────────────────────
@@ -1047,7 +1066,14 @@ class Handler(BaseHTTPRequestHandler):
                 named = [(n, d) for n, d in named if biz_of(n) in allowed]
 
             # 评分
-            scores = score_tools(cfg, task, named) if task else {}
+            # 工具少时不值得调模型：1 个工具评分实测耗时 6.4 秒，
+            # 而结果一定是全留（没有可比较的对象）。
+            min_score_count = int(gov.get('minScoreCount', 4))
+            if len(named) <= min_score_count or not task:
+                scores = {}
+                log(f'工具数 {len(named)} ≤ {min_score_count}，跳过评分直接保留')
+            else:
+                scores = score_tools(cfg, task, named)
             thr = cfg['scoring'].get('threshold', 80)
 
             # 重建 kept（按 named 顺序，保证与评分对齐）
@@ -1084,19 +1110,72 @@ class Handler(BaseHTTPRequestHandler):
                         'description': ds,
                         'parameters': new_params,
                     }})
+            # 兜底：评分把所有工具剃光时，至少留分数最高的几个，
+            # 否则模型失去全部能力（实测出现过 1→0）。
+            if not kept and named:
+                min_keep = max(1, min(int(gov.get('minKeepTools', 3)), len(named)))
+                ranked = sorted(
+                    named,
+                    key=lambda x: -(scores.get(x[0]) or 0))[:min_keep]
+                for nm, ds in ranked:
+                    orig = name2tool.get(nm)
+                    if orig is None:
+                        continue
+                    fn = orig.get('function') if isinstance(
+                        orig.get('function'), dict) else orig
+                    src_params = fn.get('parameters') or {}
+                    src_props = src_params.get('properties') or {}
+                    src_req = set(src_params.get('required') or [])
+                    slim = {}
+                    for pk, pv in src_props.items():
+                        pt = pv.get('type') if isinstance(pv, dict) else 'string'
+                        slim[pk] = {'type': pt or 'string'}
+                    np_ = {'type': 'object', 'properties': slim}
+                    if src_req:
+                        np_['required'] = [k for k in slim if k in src_req]
+                    kept.append({'type': 'function', 'function': {
+                        'name': nm, 'description': ds, 'parameters': np_}})
+                log(f'工具被全剔除，兜底保留 {len(kept)} 个（{", ".join(n for n, _ in ranked)}）')
+
             tools_out = kept
             n_after = len(kept)
+
+        # ── 预检：历史库有内容才注入 rag_* 工具 ──
+        # 业务原则：RAG 是记忆辅助，不是必经关卡。
+        # 历史为空时注入检索工具，模型会反复空转（实测连调 6 轮全空，
+        # 耗尽轮次后给用户返回空回复），反而妨碍它用自身知识作答。
+        rag_available = False
+        hist_count = 0
+        if gov.get('coreToolsEnabled', True):
+            try:
+                _pc = RS.connect()
+                try:
+                    hist_count = _pc.execute(
+                        'SELECT COUNT(*) FROM records_v2 WHERE session_id=?',
+                        (sid,)).fetchone()[0]
+                    min_rec = int(gov.get('ragMinRecords', 3))
+                    rag_available = hist_count >= min_rec
+                finally:
+                    _pc.close()
+            except Exception as e:
+                # 预检失败不阻断业务：宁可注入也别让用户用不了
+                log(f'RAG 预检失败（默认注入）: {e}')
+                rag_available = True
 
         # ── 合并本组件核心工具 + 同步工具索引 ──
         core_added = 0
         core_units = 0
-        if gov.get('coreToolsEnabled', True):
+        if gov.get('coreToolsEnabled', True) and rag_available:
             before_merge = units_of(tools_out)
             tools_out, core_added = CT.merge_into(tools_out)
             core_units = units_of(tools_out) - before_merge
             out_tools = tools_out
+            log(f'会话历史 {hist_count} 条 → 注入 {core_added} 个 rag 工具')
         else:
             out_tools = tools_out
+            if gov.get('coreToolsEnabled', True):
+                log(f'会话历史仅 {hist_count} 条 → 不注入 rag 工具'
+                    f'（模型直接用自身知识作答）')
 
         # 每次治理都同步工具索引（去重后入库）
         try:
@@ -1622,6 +1701,52 @@ class Handler(BaseHTTPRequestHandler):
             f'{len(r.get("evidence") or [])} 条证据 / {r.get("ms")}ms')
         self.send_json(200, r)
 
+    def _archive_messages(self, sid, messages, gov, task=''):
+        """把消息入库（不替换），供后续检索。
+
+        与 quantify_history 的区别：只入库，不改 messages。
+        """
+        recs = []
+        for i, m in enumerate(messages):
+            if not isinstance(m, dict):
+                continue
+            role = m.get('role')
+            if role in ('system', 'developer'):
+                continue          # 系统提示词不入历史库
+            c = m.get('content')
+            if isinstance(c, str):
+                text = c
+            elif isinstance(c, list):
+                text = json.dumps(c, ensure_ascii=False)
+            else:
+                text = ''
+            if not text:
+                continue
+            recs.append({
+                'kind': role or 'other',
+                'seq': i,
+                'body': text,
+                'summary': first_sentence(text, 240),
+                'keywords': [],
+            })
+
+        if not recs:
+            return
+
+        conn = RS.connect()
+        try:
+            RS.purge_expired(conn)
+            saved = RS.save_records(
+                conn, sid, recs,
+                ttl=int(gov.get('ttlSec', RS.DEFAULT_TTL_SEC)),
+                max_lifetime=int(gov.get('maxLifetimeSec',
+                                         RS.DEFAULT_MAX_LIFETIME_SEC)),
+                embedder=None)
+            if saved.get('saved'):
+                log(f'已入库 {saved["saved"]} 条（去重 {saved.get("dup", 0)}）')
+        finally:
+            conn.close()
+
     # ── 历史量化 ──
     def quantify_history(self, sid, messages, gov, task=''):
         """把较旧的历史消息量化入库，返回统计。
@@ -1661,11 +1786,17 @@ class Handler(BaseHTTPRequestHandler):
             auto_note = f'biz({b}→{mode})'
 
         if mode == 'full':
-            # full 模式：全量原文照发，只做入库统计不替换
+            # full 模式：原文透传，但**仍然入库**，保证后续可检索。
+            # 早期版本直接 return 不写库，导致真实客户端历史从未被记录，
+            # rag_search 永远返回空（实测连调 6 轮全空）。
             log(f'历史模式 {auto_note}：原文透传 {hist_tokens} token')
+            try:
+                self._archive_messages(sid, messages, gov, task)
+            except Exception as e:
+                log(f'full 模式入库失败（忽略）: {e}')
             return {'mode': 'full', 'messages': None,
                     'autoNote': auto_note, 'histTokens': hist_tokens,
-                    'note': 'full 模式，历史原样透传'}
+                    'note': 'full 模式，原文透传（已入库）'}
 
 
         keep_recent = int(gov.get('recentKeep', 8))
@@ -2028,6 +2159,11 @@ class Handler(BaseHTTPRequestHandler):
             log(f'代理自执行 {len(core_calls)} 个核心工具'
                 f'（客户端工具 {len(client_calls)} 个）')
 
+            # 熔断：连续空结果就不再让模型继续问下去。
+            # 实测出现过模型连调 6 轮 rag_search 全返回空，
+            # 耗尽轮次上限后给用户返回空回复。
+            empty_rounds = 0
+
             # 执行核心工具，结果回灌
             msgs.append({
                 'role': 'assistant',
@@ -2043,6 +2179,20 @@ class Handler(BaseHTTPRequestHandler):
                 result, _ = CT.execute(name, args, session_id)
                 log(f'  {name}({str(args)[:60]}) → '
                     f'{str(result)[:80].replace(chr(10), " ")}')
+
+                # 空结果判定：hits/evidence 全空，或带 error
+                is_empty = False
+                if isinstance(result, dict):
+                    if result.get('error'):
+                        is_empty = True
+                    elif 'hits' in result and not result.get('hits'):
+                        is_empty = True
+                    elif 'evidence' in result and not result.get('evidence'):
+                        is_empty = True
+                if not is_empty:
+                    empty_rounds = 0
+                else:
+                    empty_rounds += 1
                 msgs.append({
                     'role': 'tool',
                     'tool_call_id': tc['id'],
@@ -2054,22 +2204,143 @@ class Handler(BaseHTTPRequestHandler):
                 self._stream_tool_calls(client_calls, acc_text, wk, want_stream)
                 return
 
+            # 熔断：检索连续为空 → 明确告知模型用自身知识回答。
+            # 业务原则：RAG 只是记忆辅助，查不到不代表不能回答。
+            if empty_rounds >= 2:
+                log(f'  连续 {empty_rounds} 轮检索为空 → 转交工作模型自行作答')
+                msgs.append({
+                    'role': 'system',
+                    'content': (
+                        '【重要】历史检索多次返回空结果，说明本次会话的'
+                        '历史库中没有相关内容。这不影响你的能力：\n'
+                        '· 请直接基于你自己的知识完整回答用户的问题\n'
+                        '· 不要再调用任何 rag_* 检索工具\n'
+                        '· 如果确实需要项目内信息，请调用文件类工具'
+                        '（read / glob / grep）而不是历史检索\n'
+                        '· 不要告诉用户"检索失败"，就当没有历史记忆这回事，'
+                        '正常把任务做完'),
+                })
+                # 清空工具，强制模型直接作答
+                tools = []
+                empty_rounds = 0
+
             # 继续下一轮（核心工具结果已回灌）
             log(f'  核心工具已执行，发起第 {rnd + 1} 轮请求')
 
-        log(f'工具调用达 {max_rounds} 轮上限')
-        if want_stream:
-            self._ensure_done(wk['model'])
-        else:
-            self.send_json(200, {
-                'id': 'chatcmpl-glassbox',
-                'object': 'chat.completion',
-                'created': int(time.time()),
-                'model': wk['model'],
-                'choices': [{'index': 0,
-                             'message': {'role': 'assistant', 'content': ''},
-                             'finish_reason': 'length'}],
+        # ── 轮次耗尽兜底：不带工具再请求一次，确保用户拿到回答 ──
+        log(f'工具调用达 {max_rounds} 轮上限 → 兜底请求（不带工具）')
+        try:
+            fb_msgs = list(msgs)
+            fb_msgs.append({
+                'role': 'system',
+                'content': ('工具调用已达上限。请立即基于现有信息给用户'
+                            '一个完整回答，不要再调用任何工具。'),
             })
+            fb_payload = {
+                'model': wk['model'],
+                'messages': fb_msgs,
+                'temperature': body.get('temperature', 0),
+                'stream': True,
+            }
+            if body.get('max_tokens'):
+                fb_payload['max_tokens'] = body['max_tokens']
+            if body.get('stream_options'):
+                fb_payload['stream_options'] = body['stream_options']
+
+            fb_data = json.dumps(fb_payload, ensure_ascii=False).encode('utf-8')
+            fb_headers = {'Content-Type': 'application/json',
+                          'Accept': 'text/event-stream'}
+            if wk.get('sk'):
+                fb_headers['Authorization'] = 'Bearer ' + wk['sk']
+            fb_req = urllib.request.Request(url, data=fb_data,
+                                            method='POST', headers=fb_headers)
+
+            fb_text = []
+            fb_finish = None
+            fb_usage = None
+            with urllib.request.urlopen(fb_req,
+                                        timeout=wk['timeoutMs'] / 1000) as fr:
+                for raw in fr:
+                    line = raw.decode('utf-8', 'replace').strip()
+                    if not line.startswith('data:'):
+                        continue
+                    d0 = line[5:].strip()
+                    if d0 == '[DONE]':
+                        break
+                    try:
+                        ev = json.loads(d0)
+                    except json.JSONDecodeError:
+                        continue
+                    ch = (ev.get('choices') or [{}])[0]
+                    txt = (ch.get('delta') or {}).get('content')
+                    if txt:
+                        fb_text.append(txt)
+                    if ch.get('finish_reason'):
+                        fb_finish = ch['finish_reason']
+                    if ev.get('usage'):
+                        fb_usage = ev['usage']
+
+            full = ''.join(fb_text)
+            log(f'兜底回答 {len(full)} 字')
+
+            if want_stream:
+                self.send_response(200)
+                self.send_header('Content-Type',
+                                 'text/event-stream; charset=utf-8')
+                self.send_header('Cache-Control', 'no-cache')
+                self.end_headers()
+                base = {'id': 'chatcmpl-glassbox',
+                        'object': 'chat.completion.chunk',
+                        'created': int(time.time()), 'model': wk['model']}
+                for obj in (
+                    {**base, 'choices': [{'index': 0,
+                                          'delta': {'role': 'assistant',
+                                                    'content': full},
+                                          'finish_reason': None}]},
+                    {**base, 'choices': [{'index': 0, 'delta': {},
+                                          'finish_reason': fb_finish or 'stop'}]},
+                ):
+                    try:
+                        self.wfile.write(
+                            ('data: ' + json.dumps(obj, ensure_ascii=False)
+                             + '\n\n').encode('utf-8'))
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
+                try:
+                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+            else:
+                self.send_json(200, {
+                    'id': 'chatcmpl-glassbox',
+                    'object': 'chat.completion',
+                    'created': int(time.time()),
+                    'model': wk['model'],
+                    'choices': [{'index': 0,
+                                 'message': {'role': 'assistant',
+                                             'content': full},
+                                 'finish_reason': fb_finish or 'stop'}],
+                    'usage': fb_usage or {},
+                })
+            return
+        except Exception as e:
+            log(f'兜底请求失败: {e}')
+            # 最终保底：至少给客户端一个合法的结束
+            if want_stream:
+                self._ensure_done(wk['model'])
+            else:
+                self.send_json(200, {
+                    'id': 'chatcmpl-glassbox',
+                    'object': 'chat.completion',
+                    'created': int(time.time()),
+                    'model': wk['model'],
+                    'choices': [{'index': 0,
+                                 'message': {'role': 'assistant',
+                                             'content': ''},
+                                 'finish_reason': 'stop'}],
+                })
 
     def _stream_tool_calls(self, tool_calls, acc_text, wk, want_stream):
         """把工具调用以流式格式发给客户端。"""
