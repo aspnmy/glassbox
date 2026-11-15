@@ -51,3 +51,6 @@ _*.py
 .glassbox/vm/qemu/
 .glassbox/vm/id_ed25519*
 .glassbox/vm/share/
+
+# 提交信息临时文件
+_msg.txt
