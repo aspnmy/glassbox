@@ -44,3 +44,10 @@ _*.py
 # 杂项
 *.jpg
 *.png
+
+# 虚拟机（大文件，不入库）
+.glassbox/vm/disk.qcow2
+.glassbox/vm/*.log
+.glassbox/vm/qemu/
+.glassbox/vm/id_ed25519*
+.glassbox/vm/share/

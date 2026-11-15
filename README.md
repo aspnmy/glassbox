@@ -80,6 +80,52 @@ python governance-proxy.py
 
 ---
 
+## 运行模式：本机 / 虚拟机
+
+两种模式不是"哪个更快"，而是**把任务放对位置**。
+
+| 任务 | 放哪 | 原因 |
+|---|---|---|
+| HTTP 服务 | 本机 | 延迟敏感 |
+| 提示词治理 | 本机 | 字符串处理，无网络开销 |
+| RAG 存储 | 本机 | SQLite 随机读 |
+| 向量推理 | 本机 / VM | VM 模式下调 VM 内的 embedding 服务 |
+| **代码执行** | **VM** | Linux fork 快、工具链全 |
+| **Docker** | **VM** | Windows 无原生 Docker |
+| **JupyterLab** | **VM** | Linux 下体验最好 |
+
+### 三种 mode
+
+| 值 | 行为 | 适用 |
+|---|---|---|
+| `auto` | 按硬件能力自动选（默认） | 大多数情况 |
+| `native` | 全部本机跑 | VT-x 未开 / 不想装 VM |
+| `vm` | 执行类交给 VM，推理与服务仍本机 | 需要 Docker / Jupyter / Linux 工具链 |
+
+**降级保证**：选 `vm` 但 VM 不可达时，自动回退 `native`，业务不中断。
+
+### 端口规划
+
+| 服务 | 宿主机端口 | VM 内端口 |
+|---|---|---|
+| SSH | 2222 | 22 |
+| JupyterLab | 28888 | 8888 |
+| Embedding（可选） | 28899 | 8000 |
+
+### 代码复用
+
+两种模式共享同一套业务代码，差异只在执行后端：
+
+```
+core/mode.py       模式探测与能力分工
+core/executor.py   执行后端抽象
+                   ├─ NativeExecutor  subprocess（Windows）
+                   └─ VMExecutor      SSH 远程执行
+```
+
+上层只调 `executor.get().run(cmd)`，不关心在哪跑。
+换模式只换后端实现，治理流程零改动。
+
 ## 安装与迁移
 
 所有依赖都在项目主目录的 `.glassbox/` 下，**复制整个目录即可迁移**，
@@ -141,6 +187,8 @@ glassbox/
 │
 ├── core/                    基础层
 │   ├── paths.py             路径解析（数据/模型统一入口）
+│   ├── mode.py              运行模式探测（native/vm/auto）
+│   ├── executor.py          执行后端抽象（本机/SSH）
 │   ├── deps.py              依赖管理（装到 .glassbox/pkgs）
 │   ├── config.py            配置读写与默认值
 │   └── install.py           模型下载与依赖安装
@@ -178,6 +226,12 @@ glassbox/
 │   ├── test_quadrant.py     四象限测试
 │   ├── test_laya_*.py       laya 相关（6 个）
 │   └── test_int8.py         模型对比
+│
+├── vm/                      虚拟机
+│   ├── vm.py                VM 管理（安装/启停/SSH）
+│   ├── qemu_setup.py        QEMU 部署到项目内
+│   ├── provision.sh         VM 内自动配置 Docker+Jupyter
+│   └── README.md            安装指引
 │
 ├── docs/                    文档
 │   └── ARCHIVE.md           归档分支说明

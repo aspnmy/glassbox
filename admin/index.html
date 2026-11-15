@@ -28,6 +28,7 @@
     <button class="side-item active" data-tab="settings" onclick="switchTab('settings')" title="设置"><span class="si-icon">⚙</span><span class="si-label">设置</span></button>
     <button class="side-item" data-tab="cost" onclick="switchTab('cost')" title="成本对比"><span class="si-icon">📊</span><span class="si-label">成本对比</span><span class="cnt" id="costCnt" style="display:none">0</span></button>
     <button class="side-item" data-tab="rag" onclick="switchTab('rag')" title="RAG 数据"><span class="si-icon">🗂</span><span class="si-label">RAG 数据</span></button>
+    <button class="side-item" data-tab="runtime" onclick="switchTab('runtime')" title="运行环境"><span class="si-icon">🖥</span><span class="si-label">运行环境</span></button>
   </nav>
   <div id="sideFoot">
     <button class="side-item" onclick="toggleTheme()" title="切换明暗主题">
@@ -582,6 +583,71 @@
 </div>
 
 <div id="paneRag" class="tab-pane">
+<h2>⑦ 运行环境 <span class="tag">本机 / 虚拟机</span></h2>
+<div class="hint" style="border-left:2px solid var(--accent);padding-left:12px">
+  两种模式不是"哪个更快"，而是<b>把任务放对位置</b>。
+  HTTP 服务、提示词治理、RAG 存储必须本机（延迟敏感）；
+  代码执行、Docker、JupyterLab 放虚拟机（Linux 原生，fork 快）。
+</div>
+
+<div class="row">
+  <div>
+    <label for="rt_mode">运行模式 <span class="en">runtimeMode</span></label>
+    <select id="rt_mode" onchange="onRuntimeModeChange()">
+      <option value="auto">auto — 按硬件能力自动选（推荐）</option>
+      <option value="native">native — 全部本机（硬件不支持虚拟化时）</option>
+      <option value="vm">vm — 执行类交给虚拟机</option>
+    </select>
+    <div class="hint" id="rt_modeHint">自动探测 VT-x/WHPX 决定</div>
+  </div>
+  <div>
+    <label>当前生效</label>
+    <div id="rt_current" style="font-size:12px;padding:7px 0;color:var(--fg-mute)">
+      检测中…
+    </div>
+  </div>
+</div>
+
+<div id="rt_capBox" style="margin-top:14px">
+  <div class="hint" style="margin-bottom:8px">
+    <b style="color:var(--accent)">任务分工</b>
+    （切模式后自动变化）
+  </div>
+  <div id="rt_caps"></div>
+</div>
+
+<div id="rt_vmBox" style="margin-top:16px;padding-top:14px;
+     border-top:1px solid var(--border-soft)">
+  <div style="display:flex;justify-content:space-between;align-items:center;
+       margin-bottom:10px">
+    <b style="font-size:12px;color:var(--accent)">虚拟机管理</b>
+    <span id="rt_vmState" style="font-size:11px;color:var(--fg-dim)">检测中…</span>
+  </div>
+  <div id="rt_vmInfo" style="font-size:11px;line-height:1.9;
+       font-family:ui-monospace,monospace;color:var(--fg-mute)">
+  </div>
+  <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px"
+            onclick="vmAction('start')">启动 VM</button>
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+            background:#21262d" onclick="vmAction('stop')">关闭 VM</button>
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+            background:#21262d" onclick="vmAction('status')">刷新状态</button>
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+            background:#21262d" onclick="openJupyter()">打开 JupyterLab</button>
+  </div>
+  <div id="rt_vmMsg" style="margin-top:10px;font-size:11px"></div>
+
+  <div class="hint" style="margin-top:14px;border-left:2px solid var(--border);
+       padding-left:12px">
+    <b style="color:var(--fg-mute)">首次使用需安装虚拟机</b><br>
+    在项目目录执行：<code>python vm/vm.py install</code><br>
+    用 VNC 连 <code>127.0.0.1:5901</code> 完成 Debian 安装（约 10 分钟），<br>
+    然后运行 <code>vm/provision.sh</code> 自动装 Docker + JupyterLab。<br>
+    详细步骤见 <code>vm/README.md</code>。
+  </div>
+</div>
+
 <h2>RAG 数据浏览与人工打分 <span class="tag">修正评分体系</span></h2>
 <div class="hint" style="border-left:2px solid var(--accent);padding-left:12px">
   <b style="color:var(--accent)">评分标准</b>：内容越接近方法论，分值越高；内容越无知识性，分值越低。

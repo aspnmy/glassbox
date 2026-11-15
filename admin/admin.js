@@ -1,4 +1,181 @@
 
+// ══════════ 运行环境 ══════════
+var RT_CACHE = null;
+
+async function loadRuntime(){
+  try{
+    var r = await fetch('/admin/runtime');
+    var d = await r.json();
+    if(d.error){ return; }
+    RT_CACHE = d;
+    renderRuntime(d);
+  }catch(e){
+    var el = $('rt_current');
+    if(el) el.textContent = '探测失败: ' + e.message;
+  }
+}
+
+function renderRuntime(d){
+  var cap = d.cap || {};
+  var cur = d.current || 'native';
+  var rec = d.recommend || 'native';
+
+  // 模式下拉
+  var sel = $('rt_mode');
+  if(sel){
+    var cfgMode = window.__rtCfgMode || 'auto';
+    sel.value = cfgMode;
+  }
+
+  // 当前生效
+  var ce = $('rt_current');
+  if(ce){
+    var txt = cur === 'vm' ? '\u865a\u62df\u673a\u6a21\u5f0f'
+                           : '\u672c\u673a\u6a21\u5f0f';
+    var color = cur === 'vm' ? 'var(--ok)' : 'var(--accent)';
+    ce.innerHTML = '<b style="color:' + color + '">' + txt + '</b>'
+      + ' \u00b7 \u6267\u884c\u540e\u7aef ' + (d.executor ?
+        d.executor.backend : '?');
+  }
+
+  // 提示
+  var mh = $('rt_modeHint');
+  if(mh){
+    if(rec === cur){
+      mh.innerHTML = '<span style="color:var(--ok)">\u2713 ' ;
+      mh.textContent = '\u27a4 ' + (d.reason || '');
+    } else {
+      mh.textContent = '\u63a8\u8350 ' + rec + '\uff1a' + (d.reason || '');
+    }
+  }
+
+  // 能力分工
+  var box = $('rt_caps');
+  if(box && d.caps){
+    var rows = [];
+    var label = {
+      httpService: 'HTTP \u670d\u52a1',
+      promptGovernance: '\u63d0\u793a\u8bcd\u6cbb\u7406',
+      ragStorage: 'RAG \u5b58\u50a8',
+      vectorInference: '\u5411\u91cf\u63a8\u7406',
+      codeExec: '\u4ee3\u7801\u6267\u884c',
+      docker: 'Docker',
+      jupyter: 'JupyterLab',
+      batchFiles: '\u6279\u91cf\u6587\u4ef6'
+    };
+    var html = '<table style="width:100%;font-size:11px;'
+      + 'border-collapse:collapse">';
+    html += '<tr style="color:var(--fg-dim)">'
+      + '<td style="padding:4px 6px;border-bottom:1px solid var(--border-soft)">'
+      + '\u4efb\u52a1</td>'
+      + '<td style="padding:4px 6px;border-bottom:1px solid var(--border-soft)">'
+      + '\u4f4d\u7f6e</td>'
+      + '<td style="padding:4px 6px;border-bottom:1px solid var(--border-soft)">'
+      + '\u7406\u7531</td></tr>';
+    Object.keys(d.caps).forEach(function(k){
+      var v = d.caps[k];
+      var where = v.where;
+      var col = where === 'vm' ? 'var(--ok)'
+              : (where === 'unavailable' ? 'var(--fg-dark)' : 'var(--accent)');
+      var wtext = where === 'vm' ? '\u865a\u62df\u673a'
+                : (where === 'unavailable' ? '\u4e0d\u53ef\u7528' : '\u672c\u673a');
+      html += '<tr>';
+      html += '<td style="padding:4px 6px;color:var(--fg-mute)">'
+            + (label[k] || k) + '</td>';
+      html += '<td style="padding:4px 6px;color:' + col + '">' + wtext + '</td>';
+      html += '<td style="padding:4px 6px;color:var(--fg-dim)">'
+            + (v.reason || '') + '</td>';
+      html += '</tr>';
+    });
+    html += '</table>';
+    box.innerHTML = html;
+  }
+
+  // VM 状态
+  var vs = $('rt_vmState');
+  if(vs){
+    if(!cap.vmDeployed){
+      vs.innerHTML = '<span style="color:var(--fg-dark)">QEMU \u672a\u90e8\u7f72</span>';
+    } else if(!cap.vmDiskExists){
+      vs.innerHTML = '<span style="color:var(--warn)">\u78c1\u76d8\u672a\u521b\u5efa</span>';
+    } else if(cap.vmRunning){
+      vs.innerHTML = '<span style="color:var(--ok)">\u2713 \u8fd0\u884c\u4e2d (PID '
+        + cap.vmPids.join(',') + ')</span>';
+    } else {
+      vs.innerHTML = '<span style="color:var(--fg-mute)">\u5df2\u5b89\u88c5\uff0c\u672a\u542f\u52a8</span>';
+    }
+  }
+
+  var vi = $('rt_vmInfo');
+  if(vi){
+    var lines = [];
+    lines.push('<span style="color:var(--fg-dim)">QEMU    </span>'
+      + (cap.vmDeployed ? '\u2713 \u5df2\u90e8\u7f72' : '\u2717 \u672a\u90e8\u7f72'));
+    lines.push('<span style="color:var(--fg-dim)">WHPX    </span>'
+      + (cap.whpx ? '\u2713 \u53ef\u7528\uff08\u786c\u4ef6\u52a0\u901f\uff09'
+                  : '\u2717 ' + (cap.whpxNote || '\u4e0d\u53ef\u7528')));
+    if(cap.vmDiskExists){
+      lines.push('<span style="color:var(--fg-dim)">\u78c1\u76d8    </span>'
+        + cap.vmDiskSizeGB + ' GB');
+    }
+    if(cap.ports){
+      lines.push('<span style="color:var(--fg-dim)">SSH     </span>127.0.0.1:'
+        + cap.ports.ssh + '  ' + (cap.sshReady ? '<span style="color:var(--ok)">\u2713</span>' : '\u2717'));
+      lines.push('<span style="color:var(--fg-dim)">Jupyter </span>127.0.0.1:'
+        + cap.ports.jupyter + '  ' + (cap.jupyterReady ? '<span style="color:var(--ok)">\u2713</span>' : '\u2717'));
+    }
+    vi.innerHTML = lines.join('<br>');
+  }
+}
+
+async function onRuntimeModeChange(){
+  var v = $('rt_mode').value;
+  window.__rtCfgMode = v;
+  // 保存到后端配置
+  try{
+    await fetch('/admin/config', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({governance:{runtimeMode:v}})
+    });
+    await loadRuntime();
+  }catch(e){}
+}
+
+async function vmAction(act){
+  var msg = $('rt_vmMsg');
+  if(msg) msg.innerHTML = '<span style="color:var(--warn)">'
+    + act + ' \u4e2d\uff0c\u8bf7\u7a0d\u5019\u2026</span>';
+  try{
+    var r = await fetch('/admin/runtime/action', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action:act})
+    });
+    var d = await r.json();
+    if(d.error){
+      if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 '
+        + (d.error.message || '') + '</span>';
+      return;
+    }
+    if(msg) msg.innerHTML = '<pre style="margin:0;font-size:10px;'
+      + 'color:var(--fg-mute);white-space:pre-wrap;max-height:120px;'
+      + 'overflow:auto">' + (d.output || d.message || '') + '</pre>';
+    setTimeout(loadRuntime, 800);
+  }catch(e){
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 '
+      + e.message + '</span>';
+  }
+}
+
+function openJupyter(){
+  if(!RT_CACHE || !RT_CACHE.cap || !RT_CACHE.cap.jupyterReady){
+    alert('JupyterLab \u672a\u5c31\u7eea\u3002\u8bf7\u5148\u542f\u52a8 VM '
+      + '\u5e76\u786e\u8ba4 provision.sh \u5df2\u6267\u884c\u3002');
+    return;
+  }
+  var p = RT_CACHE.cap.ports.jupyter;
+  window.open('http://127.0.0.1:' + p + '/lab?token=glassbox', '_blank');
+}
+
 // ══════════ 侧边栏展开/收起 ══════════
 function applySideBar(mode){
   var mini = (mode === 'mini');
@@ -536,6 +713,7 @@ async function loadRagTopics(){
 
 // ── Tab 切换 ──
 function switchTab(name){
+  if(name === 'runtime') setTimeout(loadRuntime, 60);
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === name);
   });
@@ -1490,6 +1668,7 @@ async function load(){
   loadEndpoint();
   loadPaths();
   loadDeps();
+  loadRuntime();
 
   // 恢复上次访问的 tab（成本页才拉数据）
   let tab = 'settings';

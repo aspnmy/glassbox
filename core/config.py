@@ -128,6 +128,11 @@ DEFAULTS = {
         'minKeepTools': 3,
         # 会话历史少于此条数时不注入 rag 工具（避免模型空转）
         'ragMinRecords': 3,
+        # ── 运行模式 ──
+        #   auto   按硬件能力自动选（推荐）
+        #   native 全部本机跑（硬件不支持虚拟化时）
+        #   vm     执行类任务交给虚拟机，推理与服务仍本机
+        'runtimeMode': 'auto',
         # ── laya 决策模型（自托管 CPU，协议非 OpenAI）──
         'laya': {
             # 单节点部署：镜像内嵌模型，CPU 模式

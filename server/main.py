@@ -51,6 +51,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse as up
+import subprocess
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -976,6 +977,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/runtime':
+            self.handle_runtime(None, None)
         elif p == '/admin/deps':
             self.handle_deps(None, False)
         elif p == '/admin/paths':
@@ -1018,6 +1021,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
+            return
+        if p == '/admin/runtime/action':
+            self.handle_runtime(raw, 'act')
             return
         if p == '/admin/deps/install':
             self.handle_deps(raw, True)
@@ -1381,6 +1387,75 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(200, DEPS.describe())
         except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 运行环境 ──
+    def handle_runtime(self, raw=None, action=None):
+        """GET  /admin/runtime           探测环境与当前模式
+           POST /admin/runtime/action    VM 启停
+        """
+        try:
+            from core import mode as MODE
+            from core import executor as EX
+
+            if action:
+                prm = {}
+                if raw:
+                    try:
+                        prm = json.loads(raw.decode('utf-8'))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        prm = {}
+                act = str(prm.get('action') or '').lower()
+
+                if act in ('start', 'stop', 'status'):
+                    vm_py = os.path.join(_ROOT, 'vm', 'vm.py')
+                    if not os.path.exists(vm_py):
+                        self.send_json(404, {'error': {
+                            'message': 'vm/vm.py 不存在'}})
+                        return
+                    args = [sys.executable, vm_py, act]
+                    if act == 'stop':
+                        args.append('--yes')
+                    try:
+                        r = subprocess.run(
+                            args, capture_output=True, text=True,
+                            timeout=200 if act == 'start' else 60,
+                            encoding='utf-8', errors='replace',
+                            cwd=_ROOT)
+                        out = (r.stdout or '') + (r.stderr or '')
+                    except subprocess.TimeoutExpired:
+                        out = '操作超时（start 可能需要 2 分钟）'
+                    except Exception as e2:
+                        out = f'{type(e2).__name__}: {e2}'
+                    log(f'VM {act}: {out.strip()[:120]}')
+                    cap = MODE.detect()
+                    self.send_json(200, {
+                        'ok': True, 'action': act,
+                        'output': out.strip(),
+                        'cap': cap,
+                        'message': f'VM {act} 完成',
+                    })
+                    return
+
+                self.send_json(400, {'error': {
+                    'message': f'未知 action: {act}'}})
+                return
+
+            # GET：探测
+            cap = MODE.detect()
+            rec, reason = MODE.recommend(cap)
+            cur = MODE.current()
+            self.send_json(200, {
+                'cap': cap,
+                'recommend': rec,
+                'reason': reason,
+                'current': cur,
+                'caps': MODE.capabilities_for(cur),
+                'executor': EX.describe(),
+            })
+        except Exception as e:
+            log(f'runtime 端点异常: {type(e).__name__}: {e}')
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
 
