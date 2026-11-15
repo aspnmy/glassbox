@@ -2740,6 +2740,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('content-type', 'text/html; charset=utf-8')
         self.send_header('content-length', str(len(html)))
+        # 禁止缓存：面板改版后浏览器必须拿到新版本，否则会出现
+        # 「源码已改但浏览器仍报旧函数未定义」的假故障。
+        self.send_header('cache-control',
+                         'no-store, no-cache, must-revalidate, max-age=0')
+        self.send_header('pragma', 'no-cache')
+        self.send_header('expires', '0')
         self.end_headers()
         self.wfile.write(html)
 
@@ -2986,7 +2992,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 </div>
 
 <div id="envUrlBox" style="display:none;margin:10px 0">
-  <label>模型下载地址 <span class="en">modelUrl</span></label>
+  <label for="envUrl">模型下载地址 <span class="en">modelUrl</span></label>
   <input id="envUrl" placeholder="留空用默认 HuggingFace 源；可填内网镜像或 file:// 路径">
   <div class="hint">约 596 MB。内网环境建议填本地镜像地址，或先把模型放到本地再用 file:// 引用</div>
 </div>
@@ -3010,7 +3016,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <div class="row">
   <div>
-    <label>监听地址 <span class="en">host</span></label>
+    <label for="p_host">监听地址 <span class="en">host</span></label>
     <select id="p_host">
       <option value="127.0.0.1">127.0.0.1 —— 仅本机访问（安全）</option>
       <option value="0.0.0.0">0.0.0.0 —— 局域网可访问（需设 SK）</option>
@@ -3018,17 +3024,17 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">0.0.0.0 时其他机器可通过本机 IP 访问本代理</div>
   </div>
   <div>
-    <label>监听端口 <span class="en">port</span></label>
+    <label for="p_port">监听端口 <span class="en">port</span></label>
     <input id="p_port" type="number" value="8788" min="1" max="65535">
     <div class="hint">改端口后需重启代理生效</div>
   </div>
 </div>
 
-<label>接入密钥 <span class="en">sk</span></label>
+<label for="p_sk">接入密钥 <span class="en">sk</span></label>
 <input id="p_sk" placeholder="留空则不修改；客户端 apiKey 填这个值">
 <div class="hint">端侧代理自身的鉴权 SK（单一用户，暂不支持多租户）</div>
 
-<label>强制校验 <span class="en">requireSk</span></label>
+<label for="p_requiresk">强制校验 <span class="en">requireSk</span></label>
 <select id="p_requiresk">
   <option value="0">关闭 —— 本机访问无需密钥（仅建议 127.0.0.1 时用）</option>
   <option value="1">开启 —— 必须携带正确密钥才能访问</option>
@@ -3044,32 +3050,32 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <h2>① 评分模型 <span class="tag">用于工具关联打分</span></h2>
 <div class="hint">工具缩水前先调此模型给每个工具打 0-100 分，低于阈值的剔除。分片并行调用。</div>
 
-<label>接口地址 <span class="en">url</span></label>
+<label for="s_url">接口地址 <span class="en">url</span></label>
 <input id="s_url" placeholder="http://10.168.3.123:31400/v1">
 <div class="hint">评分模型所在网关的 OpenAI 兼容端点，需以 <code>/v1</code> 结尾</div>
 
-<label>访问密钥 <span class="en">sk</span></label>
+<label for="s_sk">访问密钥 <span class="en">sk</span></label>
 <input id="s_sk" placeholder="留空则不修改现有值">
 <div class="hint">评分模型的 API Key；留空或显示打码值时不覆盖</div>
 
 <div class="row">
   <div>
-    <label>模型名称 <span class="en">model</span></label>
+    <label for="s_model">模型名称 <span class="en">model</span></label>
     <input id="s_model" placeholder="aspnmy/qwen3.8-27b-local">
     <div class="hint">建议用本地小模型，零成本</div>
   </div>
   <div>
-    <label>每片工具数 <span class="en">maxPerChunk</span></label>
+    <label for="s_chunk">每片工具数 <span class="en">maxPerChunk</span></label>
     <input id="s_chunk" type="number" value="25" min="5" max="100">
     <div class="hint">单次请求给模型几个工具，实测 15-30 较优</div>
   </div>
   <div>
-    <label>并发分片数 <span class="en">concurrency</span></label>
+    <label for="s_conc">并发分片数 <span class="en">concurrency</span></label>
     <input id="s_conc" type="number" value="6" min="1" max="32">
     <div class="hint">并行请求数，实测并行比串行快 8 倍</div>
   </div>
   <div>
-    <label>保留分数阈值 <span class="en">threshold</span></label>
+    <label for="s_thr">保留分数阈值 <span class="en">threshold</span></label>
     <input id="s_thr" type="number" value="80" min="0" max="100">
     <div class="hint">≥此分的工具保留，低于则剔除</div>
   </div>
@@ -3078,20 +3084,20 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <h2>② 工作模型 <span class="tag">实际执行任务</span></h2>
 <div class="hint">客户端的 <code>model</code> 字段会被忽略，一律用这里配置的模型。</div>
 
-<label>接口地址 <span class="en">url</span></label>
+<label for="w_url">接口地址 <span class="en">url</span></label>
 <input id="w_url" placeholder="http://10.168.3.123:31400/v1">
 <div class="hint">工作模型所在网关的 OpenAI 兼容端点</div>
 
-<label>访问密钥 <span class="en">sk</span></label>
+<label for="w_sk">访问密钥 <span class="en">sk</span></label>
 <input id="w_sk" placeholder="留空则不修改现有值">
 <div class="hint">工作模型的 API Key</div>
 
-<label>模型名称 <span class="en">model</span></label>
+<label for="w_model">模型名称 <span class="en">model</span></label>
 <input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
 <div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
 
 <h2>③ 向量模型 <span class="tag">本地，自动检测</span></h2>
-<label>检测状态 <span class="en">modelDir</span></label>
+<label for="e_dir">检测状态 <span class="en">modelDir</span></label>
 <input id="e_dir" readonly>
 <div class="hint">Qwen3-Embedding-0.6B，1024 维，完全本机推理，不联网</div>
 
@@ -3099,7 +3105,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <div class="hint">客户端注入的 system 提示词实测可达 13 万单位，含大量品牌自述等无效内容。
 替换为固定提示词后，每轮前缀完全一致，工作模型前缀缓存命中率极高。</div>
 
-<label>治理模式 <span class="en">systemMode</span></label>
+<label for="g_sysmode">治理模式 <span class="en">systemMode</span></label>
 <select id="g_sysmode" onchange="toggleSys()">
   <option value="replace">replace —— 用固定提示词整体替换（推荐）</option>
   <option value="extract">extract —— 只保留安全相关片段</option>
@@ -3107,11 +3113,11 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 </select>
 <div class="hint"><code>replace</code> 省 token 最多且缓存最好；<code>extract</code> 折中；<code>keep</code> 仅调试用</div>
 
-<label>固定系统提示词 <span class="en">systemPrompt</span></label>
+<label for="g_sysprompt">固定系统提示词 <span class="en">systemPrompt</span></label>
 <textarea id="g_sysprompt" rows="8" placeholder="留空则 replace 模式不生效。示例：&#10;You are a coding assistant.&#10;Follow the workspace conventions.&#10;Ask before destructive actions."></textarea>
 <div class="hint">此文本会替换客户端全部 system/developer 消息，直接决定工作模型行为</div>
 
-<label>extract 保留关键词 <span class="en">systemExtractKeep</span></label>
+<label for="g_syskeep">extract 保留关键词 <span class="en">systemExtractKeep</span></label>
 <input id="g_syskeep" placeholder="approval,permission,sandbox,审批,权限,沙箱,安全">
 <div class="hint">仅 extract 模式生效：含这些词的 system 片段会保留</div>
 
@@ -3119,7 +3125,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <div class="hint">端侧用户需求线性关联（实测 75-99.9% 复用）。
 <code>diff</code> 让 token 恒定；<code>full</code> 全量原文防幻觉但线性膨胀。</div>
 
-<label>默认模式 <span class="en">historyMode</span></label>
+<label for="g_hmode">默认模式 <span class="en">historyMode</span></label>
 <select id="g_hmode" onchange="toggleHmode()">
   <option value="diff">diff —— 索引表 + 增量（推荐）</option>
   <option value="full">full —— 全量原文（防幻觉）</option>
@@ -3128,7 +3134,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <div class="row">
   <div>
-    <label>自动切换开关 <span class="en">historyAutoSwitch</span></label>
+    <label for="g_hauto">自动切换开关 <span class="en">historyAutoSwitch</span></label>
     <select id="g_hauto">
       <option value="1">开启 —— 按阈值自动选模式（推荐）</option>
       <option value="0">关闭 —— 固定用上面的默认模式</option>
@@ -3136,19 +3142,19 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">开启后按历史 token 量自动决定用 diff 还是 full</div>
   </div>
   <div>
-    <label>切换阈值 <span class="en">historyTokenThreshold</span></label>
+    <label for="g_hthr">切换阈值 <span class="en">historyTokenThreshold</span></label>
     <input id="g_hthr" type="number" value="20000" min="1000">
     <div class="hint">低于此值用 full 保正确率，超过用 diff 压 token</div>
   </div>
   <div>
-    <label>保留最近条数 <span class="en">recentKeep</span></label>
+    <label for="g_hkeep">保留最近条数 <span class="en">recentKeep</span></label>
     <input id="g_hkeep" type="number" value="8" min="2" max="50">
     <div class="hint">最近 N 条消息始终保留原文，不参与压缩</div>
   </div>
 </div>
 <div class="hint">实测参考：20 轮历史约 7.5k token，50 轮约 19k，100 轮约 45k</div>
 
-<label>按业务主题覆盖 <span class="en">historyModeByBiz</span></label>
+<label for="g_hbiz">按业务主题覆盖 <span class="en">historyModeByBiz</span></label>
 <input id="g_hbiz" placeholder='{"编译":"full","数据库":"diff"}'>
 <div class="hint" style="border-left:2px solid #30363d;padding-left:10px;margin-top:6px">
   <b style="color:#8b949e">格式</b>：JSON 对象，键值对形式 <code>{"关键词":"模式"}</code><br>
@@ -3170,7 +3176,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <div class="row">
   <div>
-    <label>业务场景 <span class="en">preset</span></label>
+    <label for="g_preset">业务场景 <span class="en">preset</span></label>
     <select id="g_preset">
       <option value="all">all —— 不按业务筛，只压 schema</option>
       <option value="general">general —— 日常问答</option>
@@ -3182,7 +3188,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">按业务域预筛工具；<code>all</code> 最安全</div>
   </div>
   <div>
-    <label>工具治理 <span class="en">toolsMode</span></label>
+    <label for="g_tools">工具治理 <span class="en">toolsMode</span></label>
     <select id="g_tools">
       <option value="summary">summary —— schema 压成字段名（推荐）</option>
       <option value="off">off —— 原样透传</option>
@@ -3190,7 +3196,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">实测压缩零风险，省 60%</div>
   </div>
   <div>
-    <label>提示词治理 <span class="en">promptMode</span></label>
+    <label for="g_prompt">提示词治理 <span class="en">promptMode</span></label>
     <select id="g_prompt">
       <option value="clean">clean —— 去重+剥离空行（推荐）</option>
       <option value="off">off —— 原样透传</option>
@@ -3198,7 +3204,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">清理重复消息与冗余空行</div>
   </div>
   <div>
-    <label>评分缓存时长 <span class="en">cacheTtlSec</span></label>
+    <label for="g_ttl">评分缓存时长 <span class="en">cacheTtlSec</span></label>
     <input id="g_ttl" type="number" value="3600" min="60">
     <div class="hint">单位秒；评分结果缓存，避免重试时重算</div>
   </div>
@@ -3206,7 +3212,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <div class="row">
   <div>
-    <label>历史量化开关 <span class="en">historyEnabled</span></label>
+    <label for="g_henable">历史量化开关 <span class="en">historyEnabled</span></label>
     <select id="g_henable">
       <option value="1">开启 —— 正常量化</option>
       <option value="0">关闭 —— 不做量化</option>
@@ -3214,17 +3220,17 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
     <div class="hint">关闭后历史不做入库与索引</div>
   </div>
   <div>
-    <label>量化最小体积 <span class="en">historyMinUnits</span></label>
+    <label for="g_hmin">量化最小体积 <span class="en">historyMinUnits</span></label>
     <input id="g_hmin" type="number" value="8000" min="0">
     <div class="hint">历史总单位低于此不做量化（索引可能更大）</div>
   </div>
   <div>
-    <label>数据空闲过期 <span class="en">ttlSec</span></label>
+    <label for="g_dttl">数据空闲过期 <span class="en">ttlSec</span></label>
     <input id="g_dttl" type="number" value="86400" min="600">
     <div class="hint">单位秒；每次访问重置，默认 24 小时</div>
   </div>
   <div>
-    <label>绝对最大寿命 <span class="en">maxLifetimeSec</span></label>
+    <label for="g_dmax">绝对最大寿命 <span class="en">maxLifetimeSec</span></label>
     <input id="g_dmax" type="number" value="2592000" min="3600">
     <div class="hint">单位秒；从创建起算不可延长，默认 30 天</div>
   </div>
@@ -3246,7 +3252,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <div id="cleanBar">
   <div class="row2">
     <div>
-      <label>清理档位 <span class="en">level</span></label>
+      <label for="clnLevel">清理档位 <span class="en">level</span></label>
       <select id="clnLevel">
         <option value="noise">noise —— 只清噪音（框架注入/空内容）</option>
         <option value="log" selected>log —— 清噪音+操作日志（推荐）</option>
@@ -3254,7 +3260,7 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
       </select>
     </div>
     <div>
-      <label>或按评分清理 <span class="en">byScore</span></label>
+      <label for="clnScore">或按评分清理 <span class="en">byScore</span></label>
       <select id="clnScore">
         <option value="">不按评分</option>
         <option value="0">评分 = 0</option>
@@ -3276,18 +3282,18 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 </div>
 
 <div id="ragFilters">
-  <div><label>会话</label><select id="rfSession" onchange="loadRag(0)"></select></div>
-  <div><label>类型</label><select id="rfKind" onchange="loadRag(0)">
+  <div><label for="rfKind">会话</label><select id="rfSession" onchange="loadRag(0)"></select></div>
+  <div><label for="rfKind">类型</label><select id="rfKind" onchange="loadRag(0)">
     <option value="">全部</option><option value="user">用户</option>
     <option value="assistant">助手</option><option value="tool_call">工具调用</option>
     <option value="tool_result">工具结果</option></select></div>
-  <div><label>评分状态</label><select id="rfScored" onchange="loadRag(0)">
+  <div><label for="rfOrder">评分状态</label><select id="rfScored" onchange="loadRag(0)">
     <option value="">全部</option><option value="0">未评</option>
     <option value="1">已评</option></select></div>
-  <div><label>排序</label><select id="rfOrder" onchange="loadRag(0)">
+  <div><label for="rfOrder">排序</label><select id="rfOrder" onchange="loadRag(0)">
     <option value="seq">时间序</option><option value="units">体积降序</option>
     <option value="score">评分降序</option></select></div>
-  <div class="wide"><label>搜索</label>
+  <div class="wide"><label for="rfQ">搜索</label>
     <input id="rfQ" placeholder="摘要或正文关键词"></div>
   <div><button class="env-btn" onclick="loadRag(0)">查询</button></div>
 </div>
@@ -3302,14 +3308,14 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <div id="consolBar">
   <div class="row2">
     <div>
-      <label>提炼方式 <span class="en">mode</span></label>
+      <label for="clMode">提炼方式 <span class="en">mode</span></label>
       <select id="clMode">
         <option value="rule">规则提炼 —— 快速（几秒），罗列要点</option>
         <option value="llm">模型提炼 —— 较慢（数分钟/百组），归纳结论</option>
       </select>
     </div>
     <div>
-      <label>范围 <span class="en">scope</span></label>
+      <label for="clScope">范围 <span class="en">scope</span></label>
       <select id="clScope">
         <option value="">全部会话</option>
       </select>
