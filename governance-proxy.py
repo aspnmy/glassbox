@@ -983,6 +983,9 @@ class Handler(BaseHTTPRequestHandler):
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
             return
+        if p == '/admin/rag/autoscore':
+            self.handle_rag_autoscore(raw)
+            return
         if p == '/admin/rag/clean':
             self.handle_rag_clean(raw)
             return
@@ -1305,6 +1308,101 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self.forward(cfg, out, session_id=sid)
+
+    # ── RAG 自动评分（调评分模型）──
+    def handle_rag_autoscore(self, raw):
+        """POST /admin/rag/autoscore
+
+        body: {session?, limit?, batch?, concurrency?, rescore?, preview?}
+          preview=true 只打前 5 条看效果，不写库
+        """
+        try:
+            prm = json.loads(raw.decode('utf-8')) if raw else {}
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            prm = {}
+
+        try:
+            import rag_score as RSC
+        except ImportError as e:
+            self.send_json(500, {'error': {
+                'message': f'无法加载评分模块: {e}'}})
+            return
+
+        cfg = CFG.load()
+        model_cfg = cfg['scoring']
+        if not model_cfg.get('url'):
+            self.send_json(400, {'error': {
+                'message': '评分模型未配置，请先在「① 评分模型」设置 url'}})
+            return
+
+        preview = bool(prm.get('preview'))
+        session = prm.get('session') or None
+        limit = int(prm.get('limit') or 0)
+        # 评分模型延迟波动大（实测 7~76s），默认串行避免排队
+        batch = int(prm.get('batch') or 5)
+        conc = int(prm.get('concurrency') or 1)
+        rescore = bool(prm.get('rescore'))
+
+        if preview:
+            limit = 5
+            rescore = True   # 预览时忽略已有评分
+
+        # 评分会写库，与整理/清理串行
+        got = _DB_WRITE_LOCK.acquire(timeout=120)
+        if not got:
+            self.send_json(503, {'error': {
+                'message': '另一个整理/清理/评分任务正在运行'}})
+            return
+
+        conn = RS.connect()
+        try:
+            t0 = time.time()
+
+            def prog(done, total, scored):
+                if done % 5 == 0 or done == total:
+                    log(f'自动评分 {done}/{total} 批，已评 {scored} 条')
+
+            if preview:
+                # 预览模式：dry=True，完全不写库
+                st = RSC.score_records(
+                    conn, model_cfg, session_id=session, limit=limit,
+                    batch=batch, concurrency=conc, rescore=True,
+                    progress=prog, dry=True)
+                elapsed = round(time.time() - t0, 1)
+                self.send_json(200, {
+                    'ok': True, 'preview': True,
+                    'elapsed': elapsed,
+                    'message': f'预览：试评 {st["total"]} 条，'
+                               f'耗时 {elapsed}s（未写库）',
+                    'result': st,
+                })
+                return
+
+            st = RSC.score_records(
+                conn, model_cfg, session_id=session, limit=limit,
+                batch=batch, concurrency=conc, rescore=rescore,
+                progress=prog)
+
+            elapsed = round(time.time() - t0, 1)
+            log(f'自动评分完成: {st["message"]}，耗时 {elapsed}s')
+
+            self.send_json(200, {
+                'ok': True, 'preview': False,
+                'elapsed': elapsed,
+                'result': st,
+                'stats': RS.score_stats(conn, session),
+                'message': st['message'] + f'，耗时 {elapsed}s',
+            })
+        except Exception as e:
+            log(f'自动评分失败: {type(e).__name__}: {e}')
+            self.send_json(500, {'error': {
+                'message': f'评分失败: {type(e).__name__}: {e}'}})
+        finally:
+            conn.close()
+            try:
+                _DB_WRITE_LOCK.release()
+            except RuntimeError:
+                pass
 
     # ── RAG 清理（面板按钮触发）──
     def handle_rag_clean(self, raw):
@@ -2888,6 +2986,18 @@ button:hover{background:#2ea043}
 .score-btn.clear{background:#21262d}
 .score-cur{font-size:12px;color:#3fb950;font-family:ui-monospace;
   margin-left:6px;min-width:50px}
+#autoScoreBar{background:#0d1117;border:1px solid #1f3a5f;border-radius:6px;
+  padding:14px;margin:12px 0}
+#autoScoreBar .row2{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
+#autoScoreBar .row2>div{flex:1;min-width:150px}
+#autoScoreBar label{margin:0 0 4px;font-size:11px}
+#autoScoreBar select{padding:6px 8px;font-size:12px;margin:0}
+#asStatus{margin-top:10px;font-size:12px;display:none}
+#asStatus.show{display:block}
+#asStatus .line{padding:3px 0;color:#8b949e;font-family:ui-monospace,monospace;
+  font-size:11px}
+#asStatus .ok{color:#3fb950}
+#asStatus .err{color:#f85149}
 #cleanBar{background:#0d1117;border:1px solid #3d2f2f;border-radius:6px;
   padding:14px;margin:12px 0}
 #cleanBar .row2{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}
@@ -3344,10 +3454,60 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 
 <div id="paneRag" class="tab-pane">
 <h2>RAG 数据浏览与人工打分 <span class="tag">修正评分体系</span></h2>
-<div class="hint">对记录打分（0-100）作为整理工具的输入：高分=事实密集优先提炼，
-低分=噪音可合并。打分结果存在 rag.db 的 human_score 字段。</div>
+<div class="hint" style="border-left:2px solid #1f6feb;padding-left:12px">
+  <b style="color:#58a6ff">评分标准</b>：内容越接近方法论，分值越高；内容越无知识性，分值越低。
+  <table style="width:100%;margin-top:8px;font-size:11px;border-collapse:collapse">
+    <tr><td style="color:#3fb950;width:70px;padding:2px 0">90-100</td>
+        <td style="color:#8b949e">可复用的方法论 —— 原理机制、结论、关键参数、踩过的坑、设计决策</td></tr>
+    <tr><td style="color:#7ee787;padding:2px 0">70-89</td>
+        <td style="color:#8b949e">有价值的经验 —— 实测数据、方案对比、问题定位过程</td></tr>
+    <tr><td style="color:#d29922;padding:2px 0">40-69</td>
+        <td style="color:#8b949e">过程性内容 —— 操作步骤、中间状态、临时结论</td></tr>
+    <tr><td style="color:#f0883e;padding:2px 0">10-39</td>
+        <td style="color:#8b949e">低价值 —— 寒暄、确认、无关闲聊、重复啰嗦</td></tr>
+    <tr><td style="color:#f85149;padding:2px 0">0-9</td>
+        <td style="color:#8b949e">无知识性 —— 纯报错堆栈、空泛表述、无法理解的内容</td></tr>
+  </table>
+  <div style="margin-top:8px">
+    评分存在 <code>human_score</code> 字段，整理工具会读：
+    高分内容优先提炼进方法论，低分内容可被合并或清理。
+    可以人工逐条评分，也可以用下方按钮让评分模型批量打分。
+  </div>
+</div>
 
 <div id="ragStats"></div>
+
+<div id="autoScoreBar">
+  <div class="row2">
+    <div>
+      <label for="asLimit">评分范围 <span class="en">limit</span></label>
+      <select id="asLimit">
+        <option value="20">前 20 条（快速试跑）</option>
+        <option value="50">前 50 条</option>
+        <option value="100">前 100 条</option>
+        <option value="0" selected>全部（按体积降序）</option>
+      </select>
+      <div class="hint">按记录体积从大到小评，大内容通常信息密度更高</div>
+    </div>
+    <div>
+      <label for="asRescore">已评过的 <span class="en">rescore</span></label>
+      <select id="asRescore">
+        <option value="0" selected>跳过（只评未评分的）</option>
+        <option value="1">重新评分（覆盖已有分数）</option>
+      </select>
+      <div class="hint">人工评分也会被覆盖，慎用</div>
+    </div>
+    <div style="display:flex;align-items:flex-end;gap:6px">
+      <button class="env-btn" style="background:#21262d" onclick="runAutoScore(true)">预览5条</button>
+      <button class="env-btn" onclick="runAutoScore(false)">调模型批量打分</button>
+    </div>
+  </div>
+  <div class="hint" style="margin-top:8px">
+    调用「① 评分模型」给每条记录按方法论价值打分。
+    模型打分结果标注 <code>[auto]</code> 前缀，与人工评分区分。
+  </div>
+  <div id="asStatus"></div>
+</div>
 
 <div id="cleanBar">
   <div class="row2">
@@ -3748,6 +3908,67 @@ async function runConsolidate(){
 }
 
 // ══ 清理 ══
+// ══ 自动评分 ══
+async function runAutoScore(preview){
+  const st = $('asStatus');
+  const limit = parseInt($('asLimit').value, 10) || 0;
+  const rescore = $('asRescore').value === '1';
+  const scope = $('rfSession') ? $('rfSession').value : '';
+
+  if(!preview){
+    const n = limit === 0 ? '全部未评分记录' : ('前 ' + limit + ' 条');
+    let msg = '将调用评分模型给「' + n + '」打分。';
+    if(rescore) msg += ' 注意：会覆盖现有分数（含人工评分）。';
+    msg += ' 评分越多耗时越久（约 8 条/批）。继续？';
+    if(!confirm(msg)) return;
+  }
+
+  st.className = 'show';
+  st.innerHTML = '<div class="line">' + (preview ? '预览评分中…' : '正在评分，请稍候…')
+    + '</div>';
+
+  const body = {preview: preview, limit: limit, rescore: rescore};
+  if(scope) body.session = scope;
+
+  const t0 = Date.now();
+  try{
+    const r = await fetch('/admin/rag/autoscore', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    const d = await r.json();
+    const el = ((Date.now()-t0)/1000).toFixed(1);
+
+    if(!d.ok){
+      st.innerHTML = '<div class="line err">失败：'
+        + ((d.error && d.error.message) || JSON.stringify(d.error)) + '</div>';
+      return;
+    }
+
+    const res = d.result || {};
+    let html = '<div class="line ok">✓ ' + (d.message || '完成') + '</div>';
+    html += '<div class="line">  总数 ' + (res.total || 0)
+         +  '  已评 ' + (res.scored || 0)
+         +  '  跳过 ' + (res.skipped || 0);
+    if(res.failed) html += '  失败批 ' + res.failed;
+    html += '</div>';
+    if(res.batches){
+      html += '<div class="line">  分 ' + res.batches + ' 批，每批 '
+           +  (res.batchSize || 8) + ' 条，并发 ' + (res.concurrency || 4)
+           +  '</div>';
+    }
+    if(d.preview){
+      html += '<div class="line" style="color:#d29922">（预览模式，未写入数据库）</div>';
+    }
+    st.innerHTML = html;
+
+    if(!d.preview){ setTimeout(function(){ loadRag(0); }, 400); }
+  }catch(e){
+    st.innerHTML = '<div class="line err">请求失败: ' + e.message + '</div>';
+  }
+}
+
+
 async function runClean(preview){
   const st = $('clnStatus');
   const level = $('clnLevel').value;
