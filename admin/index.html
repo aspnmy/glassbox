@@ -26,6 +26,7 @@
   </div>
   <nav id="sideNav">
     <button class="side-item active" data-tab="settings" onclick="switchTab('settings')" title="设置"><span class="si-icon">⚙</span><span class="si-label">设置</span></button>
+    <button class="side-item" data-tab="chat" onclick="switchTab('chat')" title="对话调试"><span class="si-icon">💬</span><span class="si-label">对话调试</span></button>
     <button class="side-item" data-tab="cost" onclick="switchTab('cost')" title="成本对比"><span class="si-icon">📊</span><span class="si-label">成本对比</span><span class="cnt" id="costCnt" style="display:none">0</span></button>
     <button class="side-item" data-tab="rag" onclick="switchTab('rag')" title="RAG 数据"><span class="si-icon">🗂</span><span class="si-label">RAG 数据</span></button>
     <button class="side-item" data-tab="runtime" onclick="switchTab('runtime')" title="运行环境"><span class="si-icon">🖥</span><span class="si-label">运行环境</span></button>
@@ -34,6 +35,54 @@
     <button class="side-item" onclick="toggleTheme()" title="切换明暗主题">
       <span class="si-icon">◐</span><span class="si-label">主题</span>
     </button>
+  </div>
+</div>
+
+<div id="paneChat" class="tab-pane">
+  <h1>对话调试 <span class="tag">看治理效果</span></h1>
+  <div class="sub">
+    直接对 GlassBox 发请求，实时显示<b>治理前后 token 对比</b>。
+    这是调试工具——验证治理是否生效，不替代正式客户端。
+  </div>
+
+  <div id="chatToolbar">
+    <div class="row2">
+      <div>
+        <label for="chat_sess">会话</label>
+        <select id="chat_sess" onchange="chatSwitchSession(this.value)">
+        </select>
+      </div>
+      <div>
+        <label for="chat_model">工作模型</label>
+        <input id="chat_model" placeholder="留空=用配置的工作模型">
+      </div>
+      <div>
+        <label for="chat_max">max_tokens</label>
+        <input id="chat_max" type="number" value="2000" min="1">
+      </div>
+      <div style="display:flex;align-items:flex-end;gap:6px">
+        <button type="button" class="env-btn" style="padding:6px 12px"
+                onclick="chatNewSession()">新会话</button>
+        <button type="button" class="env-btn" style="padding:6px 12px;
+                background:#21262d" onclick="chatClear()">清空</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="chatBox"></div>
+
+  <div id="chatInputWrap">
+    <textarea id="chat_input" rows="3"
+      placeholder="输入消息…  Ctrl+Enter 发送，Enter 换行"></textarea>
+    <div id="chatActions">
+      <span id="chatStat"></span>
+      <span style="flex:1"></span>
+      <button type="button" class="env-btn" id="chatSendBtn"
+              style="padding:7px 20px" onclick="chatSend()">发送</button>
+      <button type="button" class="env-btn" id="chatStopBtn"
+              style="padding:7px 14px;background:#8b2c2c;display:none"
+              onclick="chatStop()">停止</button>
+    </div>
   </div>
 </div>
 

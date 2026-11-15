@@ -714,6 +714,7 @@ async function loadRagTopics(){
 // ── Tab 切换 ──
 function switchTab(name){
   if(name === 'runtime') setTimeout(loadRuntime, 60);
+  if(name === 'chat') setTimeout(chatLoad, 60);
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === name);
   });
@@ -1805,3 +1806,287 @@ async function doRestart(){
   }
 }
 load();
+
+// ══════════ 对话调试 ══════════
+var CHAT = {
+  sessions: [],       // [{id, title, messages:[{role,content,stats}]}]
+  cur: null,
+  abort: null,
+  busy: false,
+};
+
+var CHAT_STORE = 'glassbox-chat-sessions';
+
+function chatLoad(){
+  try{
+    var raw = localStorage.getItem(CHAT_STORE);
+    if(raw) CHAT.sessions = JSON.parse(raw) || [];
+  }catch(e){ CHAT.sessions = []; }
+  if(!CHAT.sessions.length){ chatNewSession(true); }
+  else{
+    CHAT.cur = CHAT.sessions[0].id;
+    chatRenderSessions();
+    chatRender();
+  }
+}
+
+function chatSave(){
+  try{
+    // 只存最近 20 个会话，避免撑爆 localStorage
+    if(CHAT.sessions.length > 20) CHAT.sessions = CHAT.sessions.slice(0, 20);
+    localStorage.setItem(CHAT_STORE, JSON.stringify(CHAT.sessions));
+  }catch(e){}
+}
+
+function chatCurSession(){
+  return CHAT.sessions.find(function(s){ return s.id === CHAT.cur; }) || null;
+}
+
+function chatNewSession(silent){
+  var id = 'c' + Date.now().toString(36);
+  CHAT.sessions.unshift({id: id, title: '\u65b0\u4f1a\u8bdd', messages: []});
+  CHAT.cur = id;
+  chatSave();
+  chatRenderSessions();
+  chatRender();
+  if(!silent) setTimeout(function(){ $('chat_input').focus(); }, 60);
+}
+
+function chatSwitchSession(id){
+  CHAT.cur = id;
+  chatRender();
+}
+
+function chatDeleteSession(id){
+  var i = CHAT.sessions.findIndex(function(s){ return s.id === id; });
+  if(i < 0) return;
+  CHAT.sessions.splice(i, 1);
+  if(!CHAT.sessions.length) chatNewSession(true);
+  else{
+    if(CHAT.cur === id) CHAT.cur = CHAT.sessions[0].id;
+    chatSave(); chatRenderSessions(); chatRender();
+  }
+}
+
+function chatClear(){
+  var s = chatCurSession();
+  if(!s) return;
+  if(!confirm('\u6e05\u7a7a\u5f53\u524d\u4f1a\u8bdd\u7684\u5168\u90e8\u6d88\u606f\uff1f')) return;
+  s.messages = [];
+  s.title = '\u65b0\u4f1a\u8bdd';
+  chatSave(); chatRenderSessions(); chatRender();
+}
+
+function chatRenderSessions(){
+  var sel = $('chat_sess');
+  if(!sel) return;
+  sel.innerHTML = '';
+  CHAT.sessions.forEach(function(s){
+    var o = document.createElement('option');
+    o.value = s.id;
+    o.textContent = (s.title || '\u65b0\u4f1a\u8bdd') +
+      ' (' + s.messages.length + ')';
+    sel.appendChild(o);
+  });
+  sel.value = CHAT.cur;
+}
+
+function escHtml(t){
+  return String(t || '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function chatRender(){
+  var box = $('chatBox');
+  if(!box) return;
+  var s = chatCurSession();
+  if(!s || !s.messages.length){
+    box.innerHTML = '<div class="chat-empty">'
+      + '<b>\u5bf9\u8bdd\u8c03\u8bd5</b><br>'
+      + '\u53d1\u4e00\u6761\u6d88\u606f\uff0c\u770b\u6cbb\u7406\u524d\u540e\u7684 token \u5bf9\u6bd4<br>'
+      + '<span style="font-size:11px">\u6cbb\u7406\u751f\u6548\u65f6 prompt_tokens \u4f1a\u663e\u8457\u4e0b\u964d</span>'
+      + '</div>';
+    return;
+  }
+
+  var html = '';
+  s.messages.forEach(function(m, idx){
+    var isUser = (m.role === 'user');
+    var av = isUser ? '\ud83d\udc64' : '\ud83e\udd16';
+    var cls = 'msg' + (isUser ? ' msg-user' : '');
+    if(m.streaming) cls += ' msg-streaming';
+
+    html += '<div class="' + cls + '" data-idx="' + idx + '">';
+    html += '<div class="msg-avatar">' + av + '</div>';
+    html += '<div class="msg-body">';
+    html += '<div class="msg-meta">' + (isUser ? '\u4f60' : '\u5de5\u4f5c\u6a21\u578b')
+         + (m.model ? ' \u00b7 ' + escHtml(m.model) : '') + '</div>';
+    html += '<div class="msg-content">' + escHtml(m.content) + '</div>';
+
+    if(m.stats){
+      var st = m.stats;
+      html += '<div class="msg-stats">';
+      if(st.prompt_tokens != null){
+        html += 'prompt ' + st.prompt_tokens;
+      }
+      if(st.completion_tokens != null){
+        html += ' \u00b7 completion ' + st.completion_tokens;
+      }
+      if(st.governed){
+        html += ' \u00b7 <span class="bad">\u5df2\u6cbb\u7406</span>';
+      }
+      html += '</div>';
+    }
+    html += '</div></div>';
+  });
+  box.innerHTML = html;
+  box.scrollTop = box.scrollHeight;
+}
+
+function chatSetBusy(b){
+  CHAT.busy = b;
+  var sb = $('chatSendBtn'), tb = $('chatStopBtn');
+  if(sb) sb.style.display = b ? 'none' : 'inline-block';
+  if(tb) tb.style.display = b ? 'inline-block' : 'none';
+}
+
+function chatStop(){
+  if(CHAT.abort){ try{ CHAT.abort.abort(); }catch(e){} }
+  CHAT.abort = null;
+  chatSetBusy(false);
+}
+
+async function chatSend(){
+  if(CHAT.busy) return;
+  var input = $('chat_input');
+  var text = (input.value || '').trim();
+  if(!text) return;
+
+  var s = chatCurSession();
+  if(!s) return;
+
+  // 追加用户消息
+  s.messages.push({role: 'user', content: text});
+  if(s.title === '\u65b0\u4f1a\u8bdd'){
+    s.title = text.slice(0, 18) + (text.length > 18 ? '\u2026' : '');
+  }
+  input.value = '';
+  chatSave(); chatRenderSessions(); chatRender();
+
+  // 占位助手消息
+  var ai = {role: 'assistant', content: '', streaming: true, stats: null};
+  s.messages.push(ai);
+  chatRender();
+  chatSetBusy(true);
+
+  // 构造请求
+  var model = ($('chat_model').value || '').trim();
+  var maxTok = parseInt(($('chat_max').value || '2000'), 10) || 2000;
+
+  var msgs = s.messages
+    .filter(function(m){ return !m.streaming && m.content; })
+    .map(function(m){ return {role: m.role, content: m.content}; });
+
+  var body = {
+    messages: msgs,
+    max_tokens: maxTok,
+    stream: true,
+    stream_options: {include_usage: true}
+  };
+  if(model) body.model = model;
+
+  var t0 = Date.now();
+  CHAT.abort = new AbortController();
+
+  try{
+    var r = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+      signal: CHAT.abort.signal
+    });
+
+    if(!r.ok){
+      var etext = await r.text();
+      ai.content = '\u8bf7\u6c42\u5931\u8d25 (' + r.status + '):\n' + etext.slice(0, 500);
+      ai.streaming = false;
+      chatRender(); chatSetBusy(false); chatSave();
+      return;
+    }
+
+    var reader = r.body.getReader();
+    var dec = new TextDecoder();
+    var buf = '';
+    var usage = null;
+    var finish = null;
+
+    while(true){
+      var chunk = await reader.read();
+      if(chunk.done) break;
+      buf += dec.decode(chunk.value, {stream: true});
+
+      var lines = buf.split('\n');
+      buf = lines.pop();
+
+      for(var i = 0; i < lines.length; i++){
+        var ln = lines[i].trim();
+        if(!ln || !ln.startsWith('data:')) continue;
+        var payload = ln.slice(5).trim();
+        if(payload === '[DONE]') continue;
+        var ev;
+        try{ ev = JSON.parse(payload); }catch(e){ continue; }
+
+        var ch = (ev.choices || [])[0] || {};
+        var delta = ch.delta || {};
+        if(delta.content){
+          ai.content += delta.content;
+          // 节流渲染
+          if(ai.content.length % 12 === 0) chatRender();
+        }
+        if(ch.finish_reason) finish = ch.finish_reason;
+        if(ev.usage) usage = ev.usage;
+      }
+    }
+
+    ai.streaming = false;
+    if(usage){
+      ai.stats = {
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        governed: true
+      };
+    }
+    var ms = Date.now() - t0;
+    var stat = $('chatStat');
+    if(stat){
+      stat.textContent = '\u5b8c\u6210 \u00b7 ' + (ms/1000).toFixed(1) + 's'
+        + (usage ? ' \u00b7 prompt ' + usage.prompt_tokens
+                 + ' / completion ' + usage.completion_tokens : '');
+    }
+    chatRender(); chatSave();
+  }catch(e){
+    ai.streaming = false;
+    if(e.name === 'AbortError'){
+      ai.content += '\n\n[\u5df2\u4e2d\u6b62]';
+    }else{
+      ai.content = ai.content || ('\u8bf7\u6c42\u5f02\u5e38: ' + e.message);
+    }
+    chatRender(); chatSave();
+  }finally{
+    CHAT.abort = null;
+    chatSetBusy(false);
+  }
+}
+
+// 键盘：Ctrl+Enter 发送
+document.addEventListener('DOMContentLoaded', function(){
+  var ta = $('chat_input');
+  if(ta){
+    ta.addEventListener('keydown', function(e){
+      if((e.ctrlKey || e.metaKey) && e.key === 'Enter'){
+        e.preventDefault();
+        chatSend();
+      }
+    });
+  }
+});
