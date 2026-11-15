@@ -25,3 +25,8 @@ index-*.json
 # 临时脚本
 _*.py
 
+
+# 杂项
+*.jpg
+*.png
+
