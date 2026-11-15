@@ -88,6 +88,7 @@ glassbox/
 ├── proxy_config.py       配置读写与校验
 ├── rag_store.py          存储层（SQLite，会话隔离 + TTL）
 ├── rag_search.py         检索层（BM25 + 向量 + RRF）
+├── embedder.py           向量后端（本地 ONNX / 外部 API）
 ├── core_tools.py         核心工具定义与执行器
 └── test-*.py             测试套件
 ```
@@ -124,6 +125,39 @@ glassbox/
 | `url` / `sk` / `model` | 实际执行任务的模型 |
 
 **客户端的 `model` 字段会被忽略，一律用这里配置的模型。**
+
+### ③ 向量模型
+
+历史检索的语义路需要向量模型。支持本地 ONNX 与外部 API 两种后端。
+
+| 参数 | 说明 |
+|---|---|
+| `provider` | `local` 本机 ONNX / `remote` 外部 API / `auto` 优先本地失败回退 |
+| `modelDir` | 本地模型目录，留空自动检测 `<GLASSBOX_HOME>/models/...` |
+| `dim` | 向量维度。local 固定 1024；remote 填 0 自动探测 |
+| `url` | 外部接口地址，如 `http://host:31400/v1`（须含 `/v1`） |
+| `sk` | 外部服务 API Key |
+| `model` | 外部模型名，如 `text-embedding-3-small` |
+
+**local**：完全离线，首次加载约 3 秒，单条约 250ms，需 596MB 模型文件。
+
+**remote**：无需本地模型，走 HTTP。适合磁盘紧张或想用更强模型。
+OpenAI 兼容即可，Ollama 可用 `nomic-embed-text`。
+
+**auto**：优先本地，本地不可用且有 remote 配置时自动回退，
+面板「探测向量后端」可看实际生效的是哪个。
+
+```json
+// 本地
+{"provider": "local", "dim": 1024}
+
+// 外部 OpenAI
+{"provider": "remote", "url": "http://host/v1", "sk": "sk-xxx",
+ "model": "text-embedding-3-small", "dim": 1536}
+
+// 自动降级
+{"provider": "auto", "url": "http://host/v1", "model": "bge-m3"}
+```
 
 ### ④ 系统提示词治理
 

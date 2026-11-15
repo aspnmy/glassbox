@@ -941,6 +941,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/embedding/probe':
+            self.handle_embedding_probe()
         elif p == '/admin/env':
             self.handle_env_check()
         elif p in ('/v1/rag/search', '/rag/search'):
@@ -1762,6 +1764,18 @@ class Handler(BaseHTTPRequestHandler):
                      'SK 必须开启校验' if host == '0.0.0.0'
                      else '仅本机可访问；如需局域网使用请把监听地址改为 0.0.0.0'),
         })
+
+    # ── 向量后端探测 ──
+    def handle_embedding_probe(self):
+        """GET /admin/embedding/probe —— 探测本地与外部向量后端。"""
+        try:
+            import embedder as EMB
+            cfg = CFG.load()
+            r = EMB.probe(cfg.get('embedding') or {})
+            self.send_json(200, r)
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
 
     # ── 环境安装（检查 / 装依赖 / 下模型）──
     def handle_env_check(self):
@@ -2724,6 +2738,12 @@ class Handler(BaseHTTPRequestHandler):
         need_restart = host_changed or port_changed
 
         path = CFG.save(cur)
+        # 向量配置可能变了，重置后端缓存
+        try:
+            import rag_search as _RG
+            _RG.reset_embedder()
+        except Exception:
+            pass
         log(f'配置已保存: {path}' +
             (f'（host/port 变更，需重启）' if need_restart else ''))
 
@@ -3096,10 +3116,52 @@ button.env-btn:disabled{background:#30363d;cursor:not-allowed;opacity:.6}
 <input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
 <div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
 
-<h2>③ 向量模型 <span class="tag">本地，自动检测</span></h2>
-<label for="e_dir">检测状态 <span class="en">modelDir</span></label>
-<input id="e_dir" readonly>
-<div class="hint">Qwen3-Embedding-0.6B，1024 维，完全本机推理，不联网</div>
+<h2>③ 向量模型 <span class="tag">本地 ONNX 或外部 API</span></h2>
+<div class="hint">向量模型用于历史检索的语义路。本地不可用时可以接外部服务。</div>
+
+<div class="row">
+  <div>
+    <label for="e_provider">后端类型 <span class="en">provider</span></label>
+    <select id="e_provider" onchange="toggleEmb()">
+      <option value="local">local —— 本机 ONNX（离线，需 596MB 模型）</option>
+      <option value="remote">remote —— 外部 OpenAI 兼容 API</option>
+      <option value="auto">auto —— 优先本地，失败回退外部</option>
+    </select>
+    <div class="hint">local 完全离线；remote 无需本地模型但走网络</div>
+  </div>
+  <div>
+    <label for="e_dim">向量维度 <span class="en">dim</span></label>
+    <input id="e_dim" type="number" value="1024" min="0">
+    <div class="hint">local 固定 1024；remote 留 0 自动探测</div>
+  </div>
+</div>
+
+<label for="e_dir">本地模型目录 <span class="en">modelDir</span></label>
+<input id="e_dir" placeholder="留空 = 自动检测 GLASSBOX_HOME/models/...">
+<div class="hint">仅 local / auto 使用。可填绝对路径指向已有模型</div>
+
+<div id="embRemoteBox">
+  <label for="e_url">外部接口地址 <span class="en">url</span></label>
+  <input id="e_url" placeholder="http://10.168.3.123:31400/v1">
+  <div class="hint">OpenAI 兼容的 /v1/embeddings 端点，须以 /v1 结尾</div>
+
+  <div class="row">
+    <div>
+      <label for="e_sk">访问密钥 <span class="en">sk</span></label>
+      <input id="e_sk" placeholder="留空则不修改">
+      <div class="hint">外部服务的 API Key</div>
+    </div>
+    <div>
+      <label for="e_model">模型名称 <span class="en">model</span></label>
+      <input id="e_model" placeholder="text-embedding-3-small">
+      <div class="hint">如 Ollama 可用 nomic-embed-text</div>
+    </div>
+  </div>
+</div>
+
+<div id="embStatus" style="margin-top:10px"></div>
+<button type="button" class="env-btn" style="margin-top:10px;padding:6px 14px"
+        onclick="probeEmb()">探测向量后端</button>
 
 <h2>④ 系统提示词治理 <span class="badge">省 token + 保前缀缓存</span></h2>
 <div class="hint">客户端注入的 system 提示词实测可达 13 万单位，含大量品牌自述等无效内容。
@@ -4251,6 +4313,55 @@ async function envAction(action){
   }
 }
 
+function toggleEmb(){
+  const p = $('e_provider').value;
+  const needRemote = (p === 'remote' || p === 'auto');
+  const box = $('embRemoteBox');
+  if(box) box.style.display = needRemote ? 'block' : 'none';
+  const dim = $('e_dim');
+  if(dim) dim.disabled = (p === 'local');
+}
+
+async function probeEmb(){
+  const box = $('embStatus');
+  box.innerHTML = '<div class="hint">探测中…</div>';
+  try{
+    const r = await fetch('/admin/embedding/probe');
+    const d = await r.json();
+    let html = '';
+    const okL = d.local && d.local.available;
+    const okR = d.remote && d.remote.available;
+
+    html += '<div style="font-size:12px;line-height:1.8">';
+    html += '<span class="badge ' + (okL?'badge-ok':'badge-no') + '">'
+         +  (okL?'✓ 本地可用':'✗ 本地不可用') + '</span>';
+    if(d.local && d.local.modelDir)
+      html += '<span style="color:#6e7681;font-size:11px;margin-left:6px">'
+           +  d.local.modelDir + '</span>';
+    html += '<br>';
+
+    html += '<span class="badge ' + (okR?'badge-ok':'badge-no') + '">'
+         +  (okR?'✓ 外部可用':'✗ 外部不可用') + '</span>';
+    if(d.remote && d.remote.dim)
+      html += '<span style="color:#6e7681;font-size:11px;margin-left:6px">'
+           +  '维度 ' + d.remote.dim + '</span>';
+    if(d.remote && d.remote.error)
+      html += '<div style="color:#f0883e;font-size:11px;margin:4px 0 0 0">'
+           +  d.remote.error.replace(/</g,'&lt;') + '</div>';
+    html += '<br>';
+
+    html += '<b>实际生效：' + (d.effective || 'none') + '</b>';
+    if(d.error)
+      html += '<div style="color:#f85149;font-size:11px">'
+           +  d.error.replace(/</g,'&lt;') + '</div>';
+    html += '</div>';
+    box.innerHTML = html;
+  }catch(e){
+    box.innerHTML = '<div class="hint" style="color:#f85149">探测失败: '
+      + e.message + '</div>';
+  }
+}
+
 function toggleSys(){
   const m=$('g_sysmode').value;
   $('g_sysprompt').disabled = (m!=='replace');
@@ -4290,8 +4401,14 @@ async function load(){
   $('w_url').value=wk.url||''; $('w_sk').value=wk.sk||'';
   $('w_model').value=wk.model||'';
 
-  $('e_dir').value = (c.embedding&&c.embedding.autoDetect!==false)
-    ? '自动检测（Qwen3-Embedding-0.6B / 1024维）' : '自定义';
+  const em = c.embedding || {};
+  $('e_provider').value = em.provider || 'local';
+  $('e_dim').value = em.dim || 1024;
+  $('e_dir').value = em.modelDir || '';
+  $('e_url').value = em.url || '';
+  $('e_sk').value = em.sk || '';
+  $('e_model').value = em.model || '';
+  toggleEmb();
 
   $('g_sysmode').value=g.systemMode||'replace';
   $('g_sysprompt').value=g.systemPrompt||'';
@@ -4333,6 +4450,9 @@ async function save(){
       maxPerChunk:+$('s_chunk').value,concurrency:+$('s_conc').value,
       threshold:+$('s_thr').value},
     working:{url:$('w_url').value,sk:$('w_sk').value,model:$('w_model').value},
+    embedding:{provider:$('e_provider').value,dim:+$('e_dim').value,
+      modelDir:$('e_dir').value,url:$('e_url').value,
+      sk:$('e_sk').value,model:$('e_model').value},
     governance:{
       systemMode:$('g_sysmode').value,
       systemPrompt:$('g_sysprompt').value,

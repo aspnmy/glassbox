@@ -110,20 +110,25 @@ _EMBEDDER = None
 
 
 def _get_embedder():
-    """懒加载本机向量模型。"""
+    """懒加载向量后端（本地 ONNX 或外部 API，按配置决定）。"""
     global _EMBEDDER
     if _EMBEDDER is None:
         try:
-            from importlib.util import spec_from_file_location, module_from_spec
-            # 同目录的 local_embedder.py
-            p = os.path.join(HERE, 'local_embedder.py')
-            spec = spec_from_file_location('le', os.path.abspath(p))
-            m = module_from_spec(spec)
-            spec.loader.exec_module(m)
-            _EMBEDDER = m.Embedder()
+            import embedder as EMB
+            import proxy_config as CFG
+            cfg = CFG.load()
+            _EMBEDDER = EMB.Embedder(cfg.get('embedding') or {})
+            if not _EMBEDDER.available():
+                _EMBEDDER = False
         except Exception:
             _EMBEDDER = False
     return _EMBEDDER or None
+
+
+def reset_embedder():
+    """配置变更后重置缓存，下次调用重新选择后端。"""
+    global _EMBEDDER
+    _EMBEDDER = None
 
 
 def vector_rank(query, vectors, matrix):

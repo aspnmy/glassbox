@@ -56,10 +56,20 @@ DEFAULTS = {
         'timeoutMs': 600000,
     },
     'embedding': {
+        # local  本机 ONNX（离线，需 596MB 模型）
+        # remote 外部 OpenAI 兼容 API（无需本地模型）
+        # auto   优先本地，本地不可用回退 remote
         'provider': 'local',
-        'modelDir': '',          # 空 = 自动检测
+        'modelDir': '',          # 空 = 自动检测 <GLASSBOX_HOME>/models/...
         'dim': 1024,
         'enabled': True,
+        # ── 外部 API（provider=remote 或 auto 回退时使用）──
+        'url': '',               # 如 http://10.168.3.123:31400/v1
+        'sk': '',
+        'model': '',             # 如 text-embedding-3-small
+        'timeoutSec': 60,
+        'batch': 64,
+        'fallbackLocal': True,   # remote 失败时是否回退本地
     },
     'governance': {
         'preset': 'all',
