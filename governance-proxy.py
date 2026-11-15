@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse as up
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -3092,13 +3093,31 @@ class Handler(BaseHTTPRequestHandler):
         elif name.endswith('.js'):
             ctype = 'application/javascript; charset=utf-8'
 
+        # 缓存策略：URL 带 ?v=<mtime>，文件一改版本就变，
+        # 所以同版本可以放心长期缓存（省流量、加载快）。
+        # 若客户端已缓存旧 URL，HTML 里的版本号变化会让它请求新 URL。
+        req_ver = ''
+        if '?' in self.path:
+            try:
+                qs = up.parse_qs(self.path.split('?', 1)[1])
+                req_ver = (qs.get('v') or [''])[0]
+            except Exception:
+                pass
+        cur_ver = asset_version()
+        is_current = (req_ver == cur_ver)
+
         self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(data)))
-        # 静态文件也禁缓存，避免改了 JS 浏览器还用旧的
-        self.send_header('Cache-Control',
-                         'no-store, no-cache, must-revalidate, max-age=0')
-        self.send_header('Pragma', 'no-cache')
+        if is_current:
+            self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+        else:
+            # 版本不匹配（手工改 URL 或旧链接）→ 不缓存，下次拿新版
+            self.send_header('Cache-Control',
+                             'no-store, no-cache, must-revalidate, max-age=0')
+            self.send_header('Pragma', 'no-cache')
+        # 供排查：响应头里带上当前版本
+        self.send_header('X-Asset-Version', cur_ver)
         self.end_headers()
         try:
             self.wfile.write(data)
@@ -3106,7 +3125,14 @@ class Handler(BaseHTTPRequestHandler):
             pass
 
     def serve_admin(self):
-        html = ADMIN_HTML.encode('utf-8')
+        # 注入静态资源版本号（文件 mtime），避免浏览器用旧的 css/js
+        ver = asset_version()
+        page = ADMIN_HTML
+        page = page.replace('/admin/static/admin.css',
+                            f'/admin/static/admin.css?v={ver}')
+        page = page.replace('/admin/static/admin.js',
+                            f'/admin/static/admin.js?v={ver}')
+        html = page.encode('utf-8')
         self.send_response(200)
         self.send_header('content-type', 'text/html; charset=utf-8')
         self.send_header('content-length', str(len(html)))
@@ -3162,6 +3188,23 @@ def _load_admin_html():
 
 
 ADMIN_HTML = _load_admin_html()
+
+# 静态资源版本号：取 admin/ 下文件的最大 mtime。
+# 文件一改，URL 里的 ?v= 就变，浏览器必然重新拉取。
+# 这样既可长期缓存（同版本命中缓存），又不会用到旧文件。
+_ASSET_FILES = ('index.html', 'admin.css', 'admin.js')
+
+
+def asset_version():
+    ver = 0
+    for f in _ASSET_FILES:
+        try:
+            mt = int(os.path.getmtime(os.path.join(ADMIN_DIR, f)))
+            if mt > ver:
+                ver = mt
+        except OSError:
+            pass
+    return str(ver or 1)
 
 
 

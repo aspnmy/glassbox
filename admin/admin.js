@@ -1,3 +1,29 @@
+
+// ══════════ 主题切换 ══════════
+function applyTheme(t){
+  var light = (t === 'light');
+  document.documentElement.setAttribute('data-theme', light ? 'light' : 'dark');
+  var btn = document.getElementById('themeToggle');
+  if(btn) btn.textContent = light ? '\u263e \u6df1\u8272' : '\u2600 \u6d45\u8272';
+  try{ localStorage.setItem('glassbox-theme', light ? 'light' : 'dark'); }catch(e){}
+}
+
+function toggleTheme(){
+  var cur = document.documentElement.getAttribute('data-theme');
+  applyTheme(cur === 'light' ? 'dark' : 'light');
+}
+
+(function initTheme(){
+  var saved = null;
+  try{ saved = localStorage.getItem('glassbox-theme'); }catch(e){}
+  if(!saved){
+    // 跟随系统
+    var mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)');
+    saved = (mq && mq.matches) ? 'light' : 'dark';
+  }
+  applyTheme(saved);
+})();
+
 function $(id){return document.getElementById(id)}
 // ══ RAG 数据浏览与打分 ══
 let RAG_OFFSET = 0;
@@ -29,7 +55,7 @@ async function loadRag(offset){
     renderRagSessionOptions(d.sessions || []);
     renderRagList(d);
   }catch(e){
-    $('ragList').innerHTML = '<div class="hint" style="color:#f85149">'
+    $('ragList').innerHTML = '<div class="hint" style="color:var(--err)">'
       + '加载失败: ' + e.message + '</div>';
   }
 }
@@ -69,7 +95,7 @@ function renderRagStats(st){
   const dist = st.dist || {};
   let dh = '';
   Object.entries(dist).forEach(([k,v]) => {
-    dh += '<span style="color:#8b949e;font-size:10px;margin-right:8px">'
+    dh += '<span style="color:var(--fg-mute);font-size:10px;margin-right:8px">'
        +  k + ':' + v + '</span>';
   });
 
@@ -77,9 +103,9 @@ function renderRagStats(st){
     '<div class="s"><div class="k">总记录</div><div class="v">'
       + fmtNum(st.total) + '</div></div>'
   + '<div class="s"><div class="k">已评分</div><div class="v" '
-      + 'style="color:#3fb950">' + fmtNum(st.scored) + '</div></div>'
+      + 'style="color:var(--ok)">' + fmtNum(st.scored) + '</div></div>'
   + '<div class="s"><div class="k">未评分</div><div class="v" '
-      + 'style="color:#f0883e">' + fmtNum(st.unscored) + '</div></div>'
+      + 'style="color:var(--warn)">' + fmtNum(st.unscored) + '</div></div>'
   + '<div class="s"><div class="k">进度</div><div class="v">'
       + st.progress + '<span style="font-size:11px">%</span></div></div>'
   + '<div class="s"><div class="k">平均分</div><div class="v">'
@@ -93,7 +119,7 @@ function renderRagList(d){
 
   if(!items.length){
     box.innerHTML = '<div class="hint" style="padding:14px;'
-      + 'border:1px dashed #30363d;border-radius:6px">没有匹配的记录</div>';
+      + 'border:1px dashed var(--border);border-radius:6px">没有匹配的记录</div>';
     $('ragPager').innerHTML = '';
     return;
   }
@@ -111,7 +137,7 @@ function renderRagList(d){
     html += '<span class="rec-kind">' + (it.kind||'?') + '</span>';
     html += '<span>seq=' + (it.seq ?? '-') + '</span>';
     html += '<span>' + fmtNum(it.units) + ' 单位</span>';
-    html += '<span style="font-family:ui-monospace;color:#484f58">'
+    html += '<span style="font-family:ui-monospace;color:var(--fg-dark)">'
          +  h + '</span>';
     html += '</div>';
 
@@ -121,7 +147,7 @@ function renderRagList(d){
 
     // 评分按钮
     html += '<div class="rec-btns">';
-    html += '<span style="font-size:11px;color:#6e7681;margin-right:4px">'
+    html += '<span style="font-size:11px;color:var(--fg-dim);margin-right:4px">'
          +  '人工评分</span>';
     // 用 data-* 携带参数，事件靠委托（避免引号拼接地狱）
     const dattr = ' data-sid="' + esc(sid) + '" data-hash="' + esc(h) + '"';
@@ -147,7 +173,7 @@ function renderRagList(d){
   // 分页
   const total = d.total || 0;
   const cur = RAG_OFFSET;
-  let pg = '<span style="font-size:12px;color:#6e7681">共 '
+  let pg = '<span style="font-size:12px;color:var(--fg-dim)">共 '
          + fmtNum(total) + ' 条　';
   if(cur > 0){
     pg += '<button class="score-btn" onclick="loadRag('
@@ -224,7 +250,7 @@ async function viewBody(session, hash){
     const d = await r.json();
     if(d.error){ alert(d.error.message || '读取失败'); return; }
 
-    const html = '<div style="font-size:12px;color:#6e7681;margin-bottom:8px">'
+    const html = '<div style="font-size:12px;color:var(--fg-dim);margin-bottom:8px">'
       + d.kind + ' · seq=' + d.seq + ' · ' + fmtNum(d.units) + ' 单位'
       + (d.truncated ? '（已截断）' : '') + '</div>'
       + '<div class="prompt-box" style="max-height:420px">'
@@ -232,9 +258,9 @@ async function viewBody(session, hash){
 
     const w = window.open('', '_blank', 'width=800,height=600');
     w.document.write('<html><head><meta charset="utf-8">'
-      + '<title>'+hash+'</title><style>body{background:#0d1117;color:#c9d1d9;'
-      + 'font-family:system-ui;padding:16px}.prompt-box{background:#010409;'
-      + 'border:1px solid #21262d;border-radius:4px;padding:12px;'
+      + '<title>'+hash+'</title><style>body{background:var(--panel);color:var(--fg);'
+      + 'font-family:system-ui;padding:16px}.prompt-box{background:var(--code-bg);'
+      + 'border:1px solid var(--border-soft);border-radius:4px;padding:12px;'
       + 'font-family:ui-monospace,monospace;font-size:11px;white-space:pre-wrap;'
       + 'overflow-y:auto}</style></head><body>' + html + '</body></html>');
     w.document.close();
@@ -353,7 +379,7 @@ async function runAutoScore(preview){
            +  '</div>';
     }
     if(d.preview){
-      html += '<div class="line" style="color:#d29922">（预览模式，未写入数据库）</div>';
+      html += '<div class="line" style="color:var(--warn2)">（预览模式，未写入数据库）</div>';
     }
     st.innerHTML = html;
 
@@ -446,7 +472,7 @@ async function loadRagTopics(){
 
     if(!topics.length){
       box.innerHTML = '<div class="hint" style="padding:14px;'
-        + 'border:1px dashed #30363d;border-radius:6px">'
+        + 'border:1px dashed var(--border);border-radius:6px">'
         + '还没有整理结果。运行 <code>python rag_consolidate.py --session ...</code>'
         + ' 生成分组摘要与主题方法论。</div>';
       return;
@@ -460,7 +486,7 @@ async function loadRagTopics(){
            +  fmtNum(t.unitsBefore) + ' → ' + fmtNum(t.unitsAfter)
            +  ' 单位 (' + t.ratio + 'x)</span></h4>';
       if(t.keywords && t.keywords.length){
-        html += '<div style="font-size:11px;color:#6e7681;margin-bottom:6px">'
+        html += '<div style="font-size:11px;color:var(--fg-dim);margin-bottom:6px">'
              +  t.keywords.map(k=>'#'+k).join(' ') + '</div>';
       }
       html += '<div class="meth">'
@@ -469,7 +495,7 @@ async function loadRagTopics(){
     });
     box.innerHTML = html;
   }catch(e){
-    $('ragTopics').innerHTML = '<div class="hint" style="color:#f85149">'
+    $('ragTopics').innerHTML = '<div class="hint" style="color:var(--err)">'
       + '加载失败: ' + e.message + '</div>';
   }
 }
@@ -500,7 +526,7 @@ async function loadCost(){
     renderCost(d);
   }catch(e){
     $('costSection').innerHTML =
-      '<div class="hint" style="color:#f85149">读取成本数据失败: '
+      '<div class="hint" style="color:var(--err)">读取成本数据失败: '
       + e.message + '</div>';
   }
 }
@@ -523,9 +549,9 @@ function miniBars(before, after){
   const saved = total - keep;
   let h = '<span class="mini-bars">';
   // 红色表示仍需发送的部分
-  for(let i=0;i<keep;i++) h += '<span style="background:#f85149"></span>';
+  for(let i=0;i<keep;i++) h += '<span style="background:var(--err)"></span>';
   // 绿色表示被治理掉的部分
-  for(let i=0;i<saved;i++) h += '<span style="background:#3fb950"></span>';
+  for(let i=0;i<saved;i++) h += '<span style="background:var(--ok)"></span>';
   return h + '</span>';
 }
 
@@ -546,7 +572,7 @@ function renderCost(d){
 
   if(d.empty){
     box.innerHTML = '<div class="hint" style="padding:14px;'
-      + 'border:1px dashed #30363d;border-radius:6px">'
+      + 'border:1px dashed var(--border);border-radius:6px">'
       + d.note + '</div>';
     return;
   }
@@ -572,8 +598,8 @@ function renderCost(d){
   // 内部请求提示
   if(d.internal && d.internal.requests > 0){
     html += '<div class="hint" style="margin-top:6px;padding:8px 10px;'
-         +  'background:#1a1500;border-left:2px solid #d29922;border-radius:4px">'
-         +  '<b style="color:#d29922">已排除 '
+         +  'background:var(--code-bg);border-left:2px solid var(--warn2);border-radius:4px">'
+         +  '<b style="color:var(--warn2)">已排除 '
          +  d.internal.requests + ' 次客户端内部请求</b>'
          +  '（会话标题生成等，' + fmtNum(d.internal.before) + ' → '
          +  fmtNum(d.internal.after) + ' 单位）。'
@@ -591,7 +617,7 @@ function renderCost(d){
   html += '</div></div>';
 
   // ── 按主题表 ──
-  html += '<h3 style="font-size:13px;color:#8b949e;margin:18px 0 8px">'
+  html += '<h3 style="font-size:13px;color:var(--fg-mute);margin:18px 0 8px">'
        +  '按业务主题</h3>';
   html += '<table class="cost-tbl"><thead><tr>'
        +  '<th>主题</th><th>次数</th><th style="text-align:right">治理前</th>'
@@ -606,7 +632,7 @@ function renderCost(d){
     if(sys.before) parts.push('系统 '+fmtNum(sys.after)+'/'+fmtNum(sys.before));
     if(tl.before){
       let t = '工具 '+fmtNum(tl.after)+'/'+fmtNum(tl.before);
-      if(tl.coreAdded) t += ' <span style="color:#f0883e">+核心'
+      if(tl.coreAdded) t += ' <span style="color:var(--warn)">+核心'
         + fmtNum(tl.coreAdded) + '</span>';
       parts.push(t);
     }
@@ -619,15 +645,15 @@ function renderCost(d){
     html += '<td class="num">'+fmtNum(b.tokAfter)+'</td>';
     html += '<td class="num '+pctClass(b.savedPct)+'">'+b.savedPct+'%</td>';
     html += '<td>'+miniBars(b.before, b.after)+'</td>';
-    html += '<td style="font-size:10px;color:#6e7681">'
+    html += '<td style="font-size:10px;color:var(--fg-dim)">'
          +  parts.join(' · ') + '</td>';
     html += '</tr>';
   });
   html += '</tbody></table>';
 
   // ── 明细 ──
-  html += '<h3 style="font-size:13px;color:#8b949e;margin:18px 0 8px">'
-       +  '最近请求明细 <span style="font-size:11px;color:#484f58">'
+  html += '<h3 style="font-size:13px;color:var(--fg-mute);margin:18px 0 8px">'
+       +  '最近请求明细 <span style="font-size:11px;color:var(--fg-dark)">'
        +  '（点击展开看实际提示词）</span></h3>';
 
   (d.items||[]).slice(0, 40).forEach((it, i) => {
@@ -637,13 +663,13 @@ function renderCost(d){
 
     html += '<details class="cost-item">';
     html += '<summary>';
-    html += '<span style="color:#6e7681;min-width:60px;font-size:11px">'
+    html += '<span style="color:var(--fg-dim);min-width:60px;font-size:11px">'
          +  when + '</span>';
     html += '<span style="flex:1;overflow:hidden;text-overflow:ellipsis;'
          +  'white-space:nowrap">' + (it.task || '(无任务文本)') + '</span>';
     if(it.isInternal){
-      html += '<span class="tag-mode" style="background:#9e6a0333;'
-           +  'color:#d29922">内部请求</span>';
+      html += '<span class="tag-mode" style="background:var(--warn-bg);'
+           +  'color:var(--warn2)">内部请求</span>';
     } else {
       html += '<span class="tag-mode">' + it.biz + '</span>';
     }
@@ -669,9 +695,9 @@ function renderCost(d){
          +  '</div></div>';
     if(tl.coreAdded){
       html += '<div class="row2"><div class="k2">核心工具新增</div><div>'
-           +  '<span style="color:#f0883e">+'+fmtNum(tl.coreAdded)+' 单位'
+           +  '<span style="color:var(--warn)">+'+fmtNum(tl.coreAdded)+' 单位'
            +  (tl.coreCount ? '（'+tl.coreCount+' 个 rag_* 工具）' : '')
-           +  '</span> <span style="color:#6e7681;font-size:11px">'
+           +  '</span> <span style="color:var(--fg-dim);font-size:11px">'
            +  '换取历史检索能力，非退化</span></div></div>';
     }
     html += '<div class="row2"><div class="k2">历史消息</div><div>'
@@ -687,14 +713,14 @@ function renderCost(d){
     if(it.submit){
       html += '<div class="row2"><div class="k2">实际提交</div><div>'
            +  fmtNum(it.submit) + ' 单位（≈'+fmtNum(Math.round(it.submit/1.8))
-           +  ' token）<span style="color:#6e7681;font-size:11px">'
+           +  ' token）<span style="color:var(--fg-dim);font-size:11px">'
            +  ' 含核心工具</span></div></div>';
     }
     html += '<div class="row2"><div class="k2">模型</div><div>'
          +  (it.model||'-') + '</div></div>';
     if(it.session){
       html += '<div class="row2"><div class="k2">会话</div><div style="'
-           +  'font-family:ui-monospace;font-size:11px;color:#6e7681">'
+           +  'font-family:ui-monospace;font-size:11px;color:var(--fg-dim)">'
            +  it.session + '</div></div>';
     }
 
@@ -703,7 +729,7 @@ function renderCost(d){
 
     // 内部请求警告
     if(it.isInternal || sm.isInternal){
-      html += '<div style="background:#1a1500;border-left:2px solid #d29922;'
+      html += '<div style="background:var(--code-bg);border-left:2px solid var(--warn2);'
            +  'padding:8px 10px;border-radius:4px;margin:8px 0;font-size:11px">'
            +  '⚠ 这是客户端内部请求（'
            +  (it.internalKind || sm.internalKind || '未知') + '），'
@@ -717,38 +743,38 @@ function renderCost(d){
       const mode = sm.systemMode || 'keep';
       const savedPct = sbU > 0 ? Math.round((1 - saU/sbU)*100) : 0;
 
-      html += '<div style="margin-top:12px;font-size:12px;color:#58a6ff;'
+      html += '<div style="margin-top:12px;font-size:12px;color:var(--accent);'
            +  'font-weight:500">① 系统提示词'
            +  ' <span class="tag-mode">'+mode+'</span>'
-           +  ' <span style="color:#6e7681;font-size:11px">'
+           +  ' <span style="color:var(--fg-dim);font-size:11px">'
            +  fmtNum(sbU)+' → '+fmtNum(saU)+' 单位'
            +  (savedPct ? '（省 '+savedPct+'%）' : '') + '</span></div>';
 
-      html += '<div style="font-size:11px;color:#6e7681;margin:6px 0 2px">'
+      html += '<div style="font-size:11px;color:var(--fg-dim);margin:6px 0 2px">'
            +  '客户端原始提交：</div>';
       html += '<div class="prompt-box" style="max-height:140px;'
-           +  'border-color:#f8514966">'
+           +  'border-color:var(--err-dim)">'
            +  (sm.systemBefore||'(无系统提示词)').replace(/</g,'&lt;')
            +  '</div>';
 
-      html += '<div style="font-size:11px;color:#6e7681;margin:8px 0 2px">'
+      html += '<div style="font-size:11px;color:var(--fg-dim);margin:8px 0 2px">'
            +  '治理后提交：</div>';
       html += '<div class="prompt-box" style="max-height:140px;'
-           +  'border-color:#3fb95066">'
+           +  'border-color:var(--ok-dim)">'
            +  (sm.systemAfter||'(无系统提示词)').replace(/</g,'&lt;')
            +  '</div>';
     }
 
     // ② 用户提问（不被治理改动）
     if(sm.userQuestion){
-      html += '<div style="margin-top:12px;font-size:12px;color:#3fb950;'
+      html += '<div style="margin-top:12px;font-size:12px;color:var(--ok);'
            +  'font-weight:500">② 用户提问'
-           +  ' <span style="color:#6e7681;font-size:11px;font-weight:400">'
+           +  ' <span style="color:var(--fg-dim);font-size:11px;font-weight:400">'
            +  '（原样保留，不做替换）</span></div>';
       html += '<div class="prompt-box" style="max-height:120px">'
            +  (sm.userQuestion+'').replace(/</g,'&lt;') + '</div>';
     } else if(sm.rawTask && !it.isInternal){
-      html += '<div style="margin-top:12px;font-size:12px;color:#3fb950;'
+      html += '<div style="margin-top:12px;font-size:12px;color:var(--ok);'
            +  'font-weight:500">② 用户提问</div>';
       html += '<div class="prompt-box" style="max-height:120px">'
            +  (sm.rawTask+'').replace(/</g,'&lt;') + '</div>';
@@ -787,7 +813,7 @@ async function loadEndpoint(){
     renderEndpoint(d);
   }catch(e){
     $('epCards').innerHTML =
-      '<div class="hint" style="color:#f85149">读取接入信息失败: '
+      '<div class="hint" style="color:var(--err)">读取接入信息失败: '
       + e.message + '</div>';
   }
 }
@@ -907,7 +933,7 @@ function renderEnv(d){
        + (modelOk ? '✓ 模型就绪' : '✗ 模型缺失') + '</span>';
   if(modelOk){
     const mb = (d.model.totalBytes/1048576).toFixed(0);
-    html += '<span style="color:#6e7681">(' + mb + ' MB)</span>';
+    html += '<span style="color:var(--fg-dim)">(' + mb + ' MB)</span>';
   }
   $('envStatus').innerHTML = html;
 
@@ -956,12 +982,12 @@ async function envAction(action){
     }
 
     prog.textContent = d.ok ? '完成 ✓' : '未完成，请查看日志';
-    prog.style.color = d.ok ? '#3fb950' : '#f85149';
+    prog.style.color = d.ok ? 'var(--ok)' : 'var(--err)';
 
     if(d.env) renderEnv(d.env);
   }catch(e){
     prog.textContent = '请求失败: ' + e.message;
-    prog.style.color = '#f85149';
+    prog.style.color = 'var(--err)';
   }finally{
     btns.forEach(id => { const b=$(id); if(b) b.disabled = false; });
   }
@@ -998,15 +1024,15 @@ async function checkLayaScoring(){
     var d = await r.json();
     if(d.ready){
       var ms = d.decision ? d.decision.ms : 0;
-      box.innerHTML = '<span style="color:#3fb950">\u2713 可用</span> '
-        + '<span style="color:#6e7681">' + (d.configured || '') + '</span> '
-        + '<span style="color:#6e7681">' + ms + 'ms</span>';
+      box.innerHTML = '<span style="color:var(--ok)">\u2713 可用</span> '
+        + '<span style="color:var(--fg-dim)">' + (d.configured || '') + '</span> '
+        + '<span style="color:var(--fg-dim)">' + ms + 'ms</span>';
     } else {
-      box.innerHTML = '<span style="color:#f85149">\u2717 不可用</span> '
-        + '<span style="color:#6e7681">请先在 ③-b 配置 laya 服务地址</span>';
+      box.innerHTML = '<span style="color:var(--err)">\u2717 不可用</span> '
+        + '<span style="color:var(--fg-dim)">请先在 ③-b 配置 laya 服务地址</span>';
     }
   }catch(e){
-    box.innerHTML = '<span style="color:#f85149">检查失败: ' + e.message + '</span>';
+    box.innerHTML = '<span style="color:var(--err)">检查失败: ' + e.message + '</span>';
   }
 }
 
@@ -1128,7 +1154,7 @@ async function saveLayaDeploy(){
     var d = await r.json();
     if(d.ok){
       var st = $('lyStatus');
-      st.innerHTML = '<div class="hint" style="color:#3fb950">'
+      st.innerHTML = '<div class="hint" style="color:var(--ok)">'
         + '\u2713 部署参数已保存</div>';
     } else {
       alert('保存失败: ' + ((d.error && d.error.message) || ''));
@@ -1185,7 +1211,7 @@ async function loadDeps(){
     } else if(d.allOk){
       html += '<span class="warn">\u26a0 有依赖在项目外，迁移会丢</span>';
     } else {
-      html += '<span style="color:#f85149">\u2717 缺少: ' + d.missing.join(', ') + '</span>';
+      html += '<span style="color:var(--err)">\u2717 缺少: ' + d.missing.join(', ') + '</span>';
     }
     html += '<br><span class="k">包目录</span><span class="v">'
          + (d.pkgsDir || '') + '</span>';
@@ -1195,8 +1221,8 @@ async function loadDeps(){
     (d.deps || []).forEach(function(it){
       var tag = it.inProject ? '\u2713项目内'
               : (it.ok ? '\u26a0项目外' : '\u2717缺失');
-      var col = it.inProject ? '#3fb950'
-              : (it.ok ? '#d29922' : '#f85149');
+      var col = it.inProject ? 'var(--ok)'
+              : (it.ok ? 'var(--warn2)' : 'var(--err)');
       html += ' <span style="color:' + col + '">' + it.pip + '(' + tag + ')</span>';
     });
     box.innerHTML = html;
@@ -1218,11 +1244,11 @@ async function installDeps(){
         + '</span>';
       setTimeout(loadDeps, 800);
     } else {
-      box.innerHTML = '<span style="color:#f85149">\u2717 '
+      box.innerHTML = '<span style="color:var(--err)">\u2717 '
         + (d.message || '安装失败') + '</span>';
     }
   }catch(e){
-    box.innerHTML = '<span style="color:#f85149">安装失败: ' + e.message + '</span>';
+    box.innerHTML = '<span style="color:var(--err)">安装失败: ' + e.message + '</span>';
   }
 }
 
@@ -1233,7 +1259,7 @@ async function probeLaya(){
     var r = await fetch('/admin/laya/probe');
     var d = await r.json();
     if(d.error){
-      box.innerHTML = '<div class="hint" style="color:#f85149">'
+      box.innerHTML = '<div class="hint" style="color:var(--err)">'
         + (d.error.message || '探测失败') + '</div>';
       return;
     }
@@ -1243,34 +1269,34 @@ async function probeLaya(){
       html += '<span class="badge ' + cls + '">'
            +  (n.ok ? '\u2713 \u53ef\u7528' : '\u2717 \u4e0d\u53ef\u7528')
            +  '</span> <code style="font-size:11px">' + n.url + '</code> '
-           +  '<span style="color:#6e7681;font-size:11px">' + n.ms + 'ms</span>';
+           +  '<span style="color:var(--fg-dim);font-size:11px">' + n.ms + 'ms</span>';
       if(n.ok && n.info){
         var loaded = (n.info.loaded || []).join(', ');
         if(loaded){
-          html += '<span style="color:#484f58;font-size:10px;margin-left:6px">'
+          html += '<span style="color:var(--fg-dark);font-size:10px;margin-left:6px">'
                +  loaded + '</span>';
         }
       }
       if(n.error){
-        html += '<div style="color:#f0883e;font-size:11px">'
+        html += '<div style="color:var(--warn);font-size:11px">'
              +  String(n.error).replace(/</g,'&lt;') + '</div>';
       }
       html += '<br>';
     });
     if(d.decision){
       if(d.decision.ok){
-        html += '<div style="color:#3fb950;margin-top:6px">'
+        html += '<div style="color:var(--ok);margin-top:6px">'
              +  '\u2713 \u51b3\u7b56\u6d4b\u8bd5\u901a\u8fc7\uff0c'
              +  '\u5ef6\u8fdf ' + d.decision.ms + 'ms</div>';
       } else if(d.decision.error){
-        html += '<div style="color:#f0883e;font-size:11px;margin-top:6px">'
+        html += '<div style="color:var(--warn);font-size:11px;margin-top:6px">'
              +  String(d.decision.error).replace(/</g,'&lt;') + '</div>';
       }
     }
     html += '</div>';
     box.innerHTML = html;
   }catch(e){
-    box.innerHTML = '<div class="hint" style="color:#f85149">'
+    box.innerHTML = '<div class="hint" style="color:var(--err)">'
       + e.message + '</div>';
   }
 }
@@ -1298,28 +1324,28 @@ async function probeEmb(){
     html += '<span class="badge ' + (okL?'badge-ok':'badge-no') + '">'
          +  (okL?'✓ 本地可用':'✗ 本地不可用') + '</span>';
     if(d.local && d.local.modelDir)
-      html += '<span style="color:#6e7681;font-size:11px;margin-left:6px">'
+      html += '<span style="color:var(--fg-dim);font-size:11px;margin-left:6px">'
            +  d.local.modelDir + '</span>';
     html += '<br>';
 
     html += '<span class="badge ' + (okR?'badge-ok':'badge-no') + '">'
          +  (okR?'✓ 外部可用':'✗ 外部不可用') + '</span>';
     if(d.remote && d.remote.dim)
-      html += '<span style="color:#6e7681;font-size:11px;margin-left:6px">'
+      html += '<span style="color:var(--fg-dim);font-size:11px;margin-left:6px">'
            +  '维度 ' + d.remote.dim + '</span>';
     if(d.remote && d.remote.error)
-      html += '<div style="color:#f0883e;font-size:11px;margin:4px 0 0 0">'
+      html += '<div style="color:var(--warn);font-size:11px;margin:4px 0 0 0">'
            +  d.remote.error.replace(/</g,'&lt;') + '</div>';
     html += '<br>';
 
     html += '<b>实际生效：' + (d.effective || 'none') + '</b>';
     if(d.error)
-      html += '<div style="color:#f85149;font-size:11px">'
+      html += '<div style="color:var(--err);font-size:11px">'
            +  d.error.replace(/</g,'&lt;') + '</div>';
     html += '</div>';
     box.innerHTML = html;
   }catch(e){
-    box.innerHTML = '<div class="hint" style="color:#f85149">探测失败: '
+    box.innerHTML = '<div class="hint" style="color:var(--err)">探测失败: '
       + e.message + '</div>';
   }
 }
