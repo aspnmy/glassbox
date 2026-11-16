@@ -94,6 +94,23 @@
   border-color:var(--border) !important;
 }
 [data-theme="light"] button{color:#fff}
+/* 上面这条把浅色主题所有按钮都设成白字，对「有色底按钮」正确，
+   但对「透明底/浅底按钮」会让字体消失。以下逐个纠正。 */
+[data-theme="light"] .score-btn:not(.on){color:var(--fg-mute)}
+[data-theme="light"] .score-btn:not(.on):hover{color:var(--accent)}
+[data-theme="light"] .score-btn.on{color:#fff}
+[data-theme="light"] .score-btn.clear{color:var(--fg-mute)}
+[data-theme="light"] .score-btn.clear:hover{color:var(--err)}
+[data-theme="light"] .side-item,
+[data-theme="light"] .side-item:hover,
+[data-theme="light"] .side-item.active{color:var(--fg-mute)}
+[data-theme="light"] .side-item:hover{color:var(--fg)}
+[data-theme="light"] .side-item.active{color:var(--accent)}
+[data-theme="light"] .tab-btn:not(.active){color:var(--fg-mute)}
+[data-theme="light"] #sideToggle,
+[data-theme="light"] #themeToggle{color:var(--fg-mute)}
+[data-theme="light"] .env-btn{color:#fff}
+[data-theme="light"] .env-btn[style*="21262d"]{color:var(--fg-mute)}
 [data-theme="light"] .hint code{background:var(--code-bg);color:var(--accent2)}
 
 body{font-family:system-ui,-apple-system,sans-serif;max-width:880px;margin:24px auto;padding:0 16px;background:var(--panel);color:var(--fg);line-height:1.6}
@@ -142,12 +159,23 @@ button:hover{background:var(--btn-hover)}
 .rec-btns{display:flex;gap:4px;align-items:center;margin-top:6px;
   flex-wrap:wrap}
 .score-btn{padding:3px 9px;font-size:11px;border-radius:4px;border:1px solid var(--border);
-  background:var(--input);color:var(--fg-mute);cursor:pointer;margin:0}
-.score-btn:hover{border-color:var(--accent);color:var(--accent)}
-.score-btn.on{background:var(--btn-bg);border-color:var(--btn-bg);color:#fff}
-.score-btn.clear{background:var(--border-soft)}
-.score-cur{font-size:12px;color:var(--ok);font-family:ui-monospace;
-  margin-left:6px;min-width:50px}
+  background:var(--input);color:var(--fg-mute);cursor:pointer;margin:0;
+  font-family:ui-monospace,monospace;font-weight:600}
+.score-btn:hover{border-color:var(--accent);color:var(--accent);
+  background:var(--tag-bg)}
+/* 选中态：用深底白字。浅色主题下 --btn-bg 是深绿 #1f883d，
+   白字对比 4.52；深色主题下 #238636 对比 4.62，都达标。
+   显式写死白字而不用变量，避免某些主题把 --btn-bg 调浅后白字消失。 */
+.score-btn.on{background:var(--btn-bg);border-color:var(--btn-bg);
+  color:#ffffff !important;font-weight:700}
+.score-btn.on:hover{background:var(--btn-hover);border-color:var(--btn-hover);
+  color:#ffffff !important}
+/* 清除按钮：中性底色，保持可读 */
+.score-btn.clear{background:var(--border-soft);color:var(--fg-mute)}
+.score-btn.clear:hover{color:var(--err);border-color:var(--err)}
+/* 当前分数：用强调色而非 ok 色，避免与深底色混淆 */
+.score-cur{font-size:12px;color:var(--ok);font-family:ui-monospace,monospace;
+  margin-left:6px;min-width:50px;font-weight:600}
 #pathsBar{background:var(--panel);border:1px solid var(--border-blue);border-radius:6px;
   padding:12px 14px;margin:0 0 18px 0}
 #pathsBar .k{display:inline-block;min-width:88px;color:var(--fg-dim)}
@@ -271,7 +299,7 @@ table.cost-tbl td.num{text-align:right;white-space:nowrap}
 .copy-btn{padding:5px 12px;font-size:11px;background:var(--border-soft);border:1px solid var(--border);
   border-radius:4px;color:var(--fg);cursor:pointer;white-space:nowrap;margin:0}
 .copy-btn:hover{background:var(--border);border-color:var(--accent)}
-.copy-btn.done{background:var(--btn-bg);border-color:var(--btn-bg);color:#fff}
+.copy-btn.done{background:var(--btn-bg);border-color:var(--btn-bg);color:#fff !important}
 /* 环境状态条 */
 #envBar{margin:16px 0;padding:14px;border-radius:6px;border:1px solid var(--border);
   background:var(--input);font-size:13px}

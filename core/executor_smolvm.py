@@ -97,16 +97,25 @@ class SmolvmExecutor(BaseExecutor):
 # ══════════ 生命周期（供面板/端点调用） ══════════
 
 def prepare(password=None, user=None):
-    """首次准备：下载 rootfs（如果还没有）。
+    """首次准备：下载镜像（如果还没有）。
 
-    不依赖 WSL / docker —— 直接走 registry v2 API。
+    不依赖 WSL / docker —— 直接走 registry v2 API，
+    构造 docker-save 归档（文件名安全，由 guest 解压）。
+
+    凭据来源优先级：
+      user/password 参数 → 环境变量 → 内置默认（内网 robot 账号）
     """
-    if os.path.isdir(SM.rootfs_dir()) and \
-            os.path.exists(os.path.join(SM.rootfs_dir(), 'usr')):
-        return {'ok': True, 'skipped': True,
-                'path': SM.rootfs_dir(), 'message': 'rootfs 已存在'}
+    t = SM.image_tar()
+    if os.path.exists(t) and os.path.getsize(t) > 1048576:
+        return {'ok': True, 'skipped': True, 'path': t,
+                'sizeMB': round(os.path.getsize(t) / 1048576, 1),
+                'message': '镜像归档已存在'}
 
-    return SM.pull_rootfs(user=user, password=password)
+    u = (user or os.environ.get('GLASSBOX_REG_USER')
+         or SM.DEFAULT_REG_USER)
+    p = (password or os.environ.get('GLASSBOX_REG_PASS')
+         or SM.DEFAULT_REG_PASS)
+    return SM.pull_rootfs(user=u, password=p)
 
 
 def ensure_machine(cpus=None, mem=None, storage=None, timeout=900):

@@ -61,6 +61,10 @@ REGISTRY_TAG = 'latest'
 # 外网备用（需要能访问 docker.1ms.run）
 FALLBACK_IMAGE = 'docker.1ms.run/library/debian:12'
 
+# 内网 registry 只读 robot 账号（有 agent-base-debian13 项目权限）
+DEFAULT_REG_USER = 'robot$agent-base-debian13'
+DEFAULT_REG_PASS = 'QR8UfSoAUvwQttRinKTOtzAeFmuslDtk'
+
 MACHINE_PREFIX = 'glassbox'
 DEFAULT_NAME = 'glassbox'
 DEFAULT_CPUS = 4
@@ -132,14 +136,20 @@ def rootfs_dir():
     return os.path.join(home(), ROOTFS_DIR_NAME)
 
 
+def image_tar():
+    return os.path.join(home(), 'image.tar')
+
+
 def image_ref():
     """返回可直接给 smolvm 的 --image 值。
 
-    优先用本地 rootfs 目录（免拉取、免 HTTPS 问题）。
+    优先级：
+      1. 本地 docker-save tar（最快，且避开 Windows 路径限制）
+      2. 外网镜像（需能访问 registry）
     """
-    r = rootfs_dir()
-    if os.path.isdir(r) and os.path.exists(os.path.join(r, 'usr')):
-        return r
+    t = image_tar()
+    if os.path.exists(t) and os.path.getsize(t) > 1048576:
+        return t
     return FALLBACK_IMAGE
 
 
@@ -199,42 +209,63 @@ def pull_rootfs(registry=None, repo=None, tag=None, user=None,
         if not layers:
             return {'ok': False, 'error': 'manifest 无 layers'}
 
-        import shutil
-        if os.path.exists(out):
-            shutil.rmtree(out, ignore_errors=True)
-        os.makedirs(out, exist_ok=True)
+        # ⚠ Windows 无法创建含 ':' 的文件名（NTFS 保留字符），
+        #   而 debian 的 dpkg info 目录里有 libzstd1:amd64.list 这类文件。
+        #   在 Windows 上直接解压 tar 会静默丢弃它们 → VM 内 dpkg 损坏
+        #   → apt 装不了任何包（实测 apt-get install procps 失败）。
+        #
+        #   解法：构造 docker save 格式的 .tar 交给 smolvm，
+        #   由它在 Linux guest 内解压。归档内所有文件名都安全
+        #   （<id>/layer.tar、manifest.json），Windows 只负责写字节流。
+        import tarfile as _tf
 
-        for l in layers:
-            dg = l['digest']
-            with _req(f'http://{reg}/v2/{rp}/blobs/{dg}') as r:
-                data = r.read()
-            with tarfile.open(fileobj=_io.BytesIO(data), mode='r:*') as t:
-                t.extractall(out)
+        layers = m.get('layers') or []
+        if not layers:
+            return {'ok': False, 'error': 'manifest 无 layers'}
 
-        # 统计
-        nf = 0
-        size = 0
-        for root, _d, files in os.walk(out):
-            for f in files:
-                nf += 1
-                try:
-                    size += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
+        cfg = m.get('config') or {}
+        cfg_dg = cfg.get('digest')
+        cfg_bytes = b'{}'
+        if cfg_dg:
+            with _req(f'http://{reg}/v2/{rp}/blobs/{cfg_dg}') as r:
+                cfg_bytes = r.read()
 
-        osr = ''
-        op = os.path.join(out, 'usr', 'lib', 'os-release')
-        if os.path.exists(op):
-            try:
-                with open(op, encoding='utf-8', errors='replace') as f:
-                    for line in f:
-                        if line.startswith('PRETTY_NAME='):
-                            osr = line.split('=', 1)[1].strip().strip('"')
-            except OSError:
-                pass
+        out_tar = dest or os.path.join(home(), 'image.tar')
+        os.makedirs(os.path.dirname(out_tar), exist_ok=True)
 
-        return {'ok': True, 'path': out, 'files': nf,
-                'sizeMB': round(size / 1048576, 1), 'os': osr}
+        manifest = [{
+            'Config': 'config.json',
+            'RepoTags': [f'{rp}:{tg}'],
+            'Layers': [],
+        }]
+
+        total = 0
+        with _tf.open(out_tar, 'w') as tf:
+            # config.json
+            ti = _tf.TarInfo('config.json')
+            ti.size = len(cfg_bytes)
+            tf.addfile(ti, _io.BytesIO(cfg_bytes))
+
+            for i, l in enumerate(layers, 1):
+                dg = l['digest']
+                with _req(f'http://{reg}/v2/{rp}/blobs/{dg}') as r:
+                    data = r.read()
+                total += len(data)
+                name = f'layer{i:02d}/layer.tar'
+                ti = _tf.TarInfo(name)
+                ti.size = len(data)
+                tf.addfile(ti, _io.BytesIO(data))
+                manifest[0]['Layers'].append(name)
+
+            mj = _json.dumps(manifest).encode()
+            ti = _tf.TarInfo('manifest.json')
+            ti.size = len(mj)
+            tf.addfile(ti, _io.BytesIO(mj))
+
+        return {'ok': True, 'path': out_tar, 'layers': len(layers),
+                'sizeMB': round(os.path.getsize(out_tar) / 1048576, 1),
+                'note': 'docker save 归档（guest 内解压，避免 Windows 路径限制）'}
+
     except Exception as e:
         return {'ok': False, 'error': f'{type(e).__name__}: {e}'}
 
