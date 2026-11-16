@@ -1485,13 +1485,23 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 运行环境 ──
     def handle_runtime(self, raw=None, action=None):
-        """GET  /admin/runtime           探测环境与当前模式
-           POST /admin/runtime/action    VM 启停
+        """GET  /admin/runtime          探测 VM 环境与当前模式
+           POST /admin/runtime/action   VM 准备/启停
+
+        VM 后端是 smolvm（轻量 libkrun 虚拟机），不是 QEMU。
+        镜像来自内网 registry，先下载层拼成 rootfs，再 --image ./dir 用，
+        避免 smolvm 对内网 HTTP registry 的 HTTPS 强制要求。
         """
         try:
             from core import mode as MODE
             from core import executor as EX
 
+            def _sm():
+                from core import smolvm as SM
+                from core import executor_smolvm as ES
+                return SM, ES
+
+            # ═══ 动作 ═══
             if action:
                 prm = {}
                 if raw:
@@ -1501,51 +1511,108 @@ class Handler(BaseHTTPRequestHandler):
                         prm = {}
                 act = str(prm.get('action') or '').lower()
 
-                if act in ('start', 'stop', 'status'):
-                    vm_py = os.path.join(_ROOT, 'vm', 'vm.py')
-                    if not os.path.exists(vm_py):
-                        self.send_json(404, {'error': {
-                            'message': 'vm/vm.py 不存在'}})
-                        return
-                    args = [sys.executable, vm_py, act]
-                    if act == 'stop':
-                        args.append('--yes')
-                    try:
-                        r = subprocess.run(
-                            args, capture_output=True, text=True,
-                            timeout=200 if act == 'start' else 60,
-                            encoding='utf-8', errors='replace',
-                            cwd=_ROOT)
-                        out = (r.stdout or '') + (r.stderr or '')
-                    except subprocess.TimeoutExpired:
-                        out = '操作超时（start 可能需要 2 分钟）'
-                    except Exception as e2:
-                        out = f'{type(e2).__name__}: {e2}'
-                    log(f'VM {act}: {out.strip()[:120]}')
-                    cap = MODE.detect()
+                try:
+                    SM, ES = _sm()
+                except Exception as e:
+                    self.send_json(500, {'error': {
+                        'message': f'smolvm 模块加载失败: {e}'}})
+                    return
+
+                if act == 'prepare':
+                    # 下载 rootfs（首次）
+                    r = ES.prepare(
+                        user=prm.get('user') or None,
+                        password=prm.get('password') or None)
+                    log(f'VM prepare: {r}')
+                    self.send_json(200, {
+                        'ok': r.get('ok', False),
+                        'action': act,
+                        'result': r,
+                        'message': ('rootfs 就绪' if r.get('ok')
+                                    else 'rootfs 准备失败'),
+                        'vm': ES.describe_all(),
+                    })
+                    return
+
+                if act == 'start':
+                    r = ES.ensure_machine(
+                        cpus=prm.get('cpus'), mem=prm.get('mem'),
+                        storage=prm.get('storage'))
+                    log(f'VM start: {r}')
+                    self.send_json(200, {
+                        'ok': r.get('ok', False), 'action': act,
+                        'result': r,
+                        'message': ('已启动' if r.get('ok') else '启动失败'),
+                        'vm': ES.describe_all(),
+                    })
+                    return
+
+                if act == 'stop':
+                    r = SM.stop()
+                    self.send_json(200, {
+                        'ok': r.get('ok', False), 'action': act,
+                        'result': r, 'message': '已停止',
+                        'vm': ES.describe_all(),
+                    })
+                    return
+
+                if act == 'delete':
+                    SM.stop()
+                    r = SM.delete(force=True)
+                    self.send_json(200, {
+                        'ok': r.get('ok', False), 'action': act,
+                        'result': r, 'message': '已删除',
+                        'vm': ES.describe_all(),
+                    })
+                    return
+
+                if act == 'status':
                     self.send_json(200, {
                         'ok': True, 'action': act,
-                        'output': out.strip(),
-                        'cap': cap,
-                        'message': f'VM {act} 完成',
+                        'vm': ES.describe_all(),
                     })
                     return
 
                 self.send_json(400, {'error': {
-                    'message': f'未知 action: {act}'}})
+                    'message': f'未知 action: {act}'
+                               '（支持 prepare/start/stop/delete/status）'}})
                 return
 
-            # GET：探测
-            cap = MODE.detect()
-            rec, reason = MODE.recommend(cap)
+            # ═══ 探测 ═══
             cur = MODE.current()
+            try:
+                from core import executor_smolvm as ES
+                vm = ES.describe_all()
+            except Exception as e:
+                vm = {'available': False, 'reason': str(e)}
+
+            # 有 rootfs + 机器能跑 → 推荐 vm
+            rec = 'native'
+            reason = ''
+            if vm.get('available') and vm.get('rootfsReady'):
+                if vm.get('running'):
+                    rec, reason = 'vm', 'VM 运行中，执行类任务已交给虚拟机'
+                elif vm.get('machineExists'):
+                    rec, reason = 'vm', 'VM 已就绪，启动后可用'
+                else:
+                    rec, reason = 'vm', 'rootfs 已就绪，首次启动约 10 秒'
+            else:
+                reason = vm.get('reason') or 'VM 未准备（需先下载 rootfs）'
+
             self.send_json(200, {
-                'cap': cap,
+                'current': cur,
                 'recommend': rec,
                 'reason': reason,
-                'current': cur,
                 'caps': MODE.capabilities_for(cur),
                 'executor': EX.describe(),
+                'vm': vm,
+                # 兼容旧字段
+                'cap': {
+                    'vmDeployed': vm.get('available', False),
+                    'vmRunning': vm.get('running', False),
+                    'vmDiskExists': vm.get('rootfsReady', False),
+                    'whpx': vm.get('available', False),
+                },
             })
         except Exception as e:
             log(f'runtime 端点异常: {type(e).__name__}: {e}')

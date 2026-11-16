@@ -59,6 +59,9 @@ MODE_NORMAL = 'normal'
 MODE_EXPERT = 'expert'
 CONFIG_KEY = 'permissionMode'
 
+# VM 模式下的工作区（Linux 路径，在虚拟机内）
+VM_WORKSPACE = '/workspace'
+
 # ── 普通模式：工作区完全权限 ──
 # 相对路径按工作区解析；绝对路径必须在工作区内
 NORMAL_RULES = {
@@ -126,8 +129,27 @@ def rules_for(mode):
 
 
 def workspace():
-    """工作区根目录。"""
+    """工作区根目录。
+
+    VM 模式下返回 Linux 路径（如 /workspace），
+    因为那时所有文件操作都发生在虚拟机里。
+    """
+    try:
+        from core import mode as MODE
+        if MODE.current() == MODE.MODE_VM:
+            return VM_WORKSPACE
+    except Exception:
+        pass
     return os.path.abspath(GP.PROJECT_DIR)
+
+
+def is_vm_mode():
+    """当前是否 VM 模式（决定路径语义）。"""
+    try:
+        from core import mode as MODE
+        return MODE.current() == MODE.MODE_VM
+    except Exception:
+        return False
 
 
 def _is_dangerous_path(path):
@@ -145,11 +167,25 @@ def _is_dangerous_path(path):
 
 
 def _inside_workspace(path):
-    """路径是否在工作区内。"""
+    """路径是否在工作区内。
+
+    VM 模式用 POSIX 语义（纯字符串前缀比较），
+    本机模式用 os.path.commonpath（含盘符判断）。
+
+    注意：VM 模式下绝不能调 os.path.abspath ——
+    Windows 上它会把 '/workspace/x' 变成 'I:\\workspace\\x'，
+    导致前缀比较必然失败。
+    """
     try:
+        if is_vm_mode():
+            ws = VM_WORKSPACE.rstrip('/')
+            p = str(path).replace('\\', '/').rstrip('/') or '/'
+            if not p.startswith('/'):
+                return False
+            return p == ws or p.startswith(ws + '/')
+
         ws = workspace()
         p = os.path.abspath(path)
-        # Windows 需同盘符才能用 commonpath
         if os.name == 'nt':
             if os.path.splitdrive(p)[0].lower() != \
                     os.path.splitdrive(ws)[0].lower():
@@ -163,13 +199,15 @@ def check_read(path, mode=None):
     """检查能否读某路径。返回 (ok, reason)。"""
     mode = mode or current()
     r = rules_for(mode)
-    p = os.path.abspath(path)
+    vm = is_vm_mode()
+    # VM 模式用 POSIX 路径，绝不做 abspath（Windows 会加盘符）
+    p = str(path).replace('\\', '/') if vm else os.path.abspath(path)
 
     if not r['readAnywhere'] and not _inside_workspace(p):
         return False, (f'普通模式只能读工作区内文件。'
                        f'工作区: {workspace()}')
 
-    if _is_dangerous_path(p) and mode != MODE_EXPERT:
+    if not vm and _is_dangerous_path(p) and mode != MODE_EXPERT:
         return False, '该路径不在允许范围内'
 
     # 敏感路径：普通模式一律禁止（即使在工作区内）
@@ -178,11 +216,12 @@ def check_read(path, mode=None):
             if frag in p.lower():
                 return False, f'普通模式禁止读取敏感路径（含 {frag}）'
 
-    try:
-        if os.path.getsize(p) > r['maxFileBytes']:
-            return False, f'文件超过 {r["maxFileBytes"]//1048576}MB 上限'
-    except OSError:
-        pass
+    if not vm:
+        try:
+            if os.path.getsize(p) > r['maxFileBytes']:
+                return False, f'文件超过 {r["maxFileBytes"]//1048576}MB 上限'
+        except OSError:
+            pass
 
     return True, ''
 
@@ -191,14 +230,21 @@ def check_write(path, mode=None):
     """检查能否写某路径。返回 (ok, reason)。"""
     mode = mode or current()
     r = rules_for(mode)
-    p = os.path.abspath(path)
+    vm = is_vm_mode()
+    p = str(path).replace('\\', '/') if vm else os.path.abspath(path)
 
     if not r['writeAnywhere'] and not _inside_workspace(p):
         return False, (f'普通模式只能写工作区内文件。'
                        f'工作区: {workspace()}')
 
-    if _is_dangerous_path(p):
+    if not vm and _is_dangerous_path(p):
         return False, '禁止写入系统关键路径'
+
+    # VM 模式：即使专家模式也保护 / 关键系统目录
+    if vm and mode == MODE_EXPERT:
+        for d in ('/etc', '/boot', '/sys', '/proc'):
+            if p == d or p.startswith(d + '/'):
+                return False, f'禁止写入系统目录 {d}'
 
     return True, ''
 
@@ -209,10 +255,11 @@ def check_delete(path, mode=None):
     r = rules_for(mode)
     if not r['delete']:
         return False, '普通模式禁止删除文件'
-    p = os.path.abspath(path)
-    if _is_dangerous_path(p):
+    vm = is_vm_mode()
+    p = str(path).replace('\\', '/') if vm else os.path.abspath(path)
+    if not vm and _is_dangerous_path(p):
         return False, '禁止删除系统关键路径'
-    if p == workspace():
+    if p.rstrip('/') == workspace().rstrip('/'):
         return False, '禁止删除工作区根目录'
     return True, ''
 
@@ -233,7 +280,9 @@ def check_exec(cmd, cwd=None, mode=None):
 
     # 普通模式：cwd 必须在工作区内
     if not r['execAnyCwd']:
-        cw = os.path.abspath(cwd or workspace())
+        vm = is_vm_mode()
+        cw = (str(cwd or workspace()).replace('\\', '/')
+              if vm else os.path.abspath(cwd or workspace()))
         if not _inside_workspace(cw):
             return False, (f'普通模式只能在以下目录执行: {workspace()}')
 

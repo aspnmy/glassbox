@@ -185,7 +185,25 @@ TOOL_NAMES = {t['function']['name'] for t in TOOLS}
 # ══════════ 工具执行 ══════════
 
 def _resolve(path, base=None):
-    """把相对路径解析到工作区或指定 base。"""
+    """把相对路径解析到工作区或指定 base。
+
+    VM 模式（Linux）与本机模式（Windows）路径语义不同：
+      VM    : /workspace 为根，相对路径拼成 /workspace/xxx
+      本机  : 项目目录为根，abs 化
+    """
+    if PERM.is_vm_mode():
+        ws = PERM.VM_WORKSPACE
+        p = str(path or '').strip()
+        if not p:
+            return ws
+        p = p.replace('\\', '/')
+        if p.startswith(ws.rstrip('/')):
+            return p                    # 已是工作区内绝对路径
+        if p.startswith('/'):
+            return p                    # 其他绝对路径（权限检查会拦）
+        b = (base or ws).replace('\\', '/').rstrip('/')
+        return f'{b}/{p}'
+
     if not path:
         return PERM.workspace()
     p = os.path.expanduser(str(path))
@@ -206,6 +224,10 @@ def t_fs_read(args):
     ok, reason = PERM.check_read(path)
     if not ok:
         return _err(reason, path=path, denied=True)
+    # VM 模式：走虚拟机
+    if PERM.is_vm_mode():
+        return _vm_read(path, args.get('offset') or 1,
+                        args.get('limit') or 0)
     if not os.path.exists(path):
         return _err('文件不存在', path=path)
     if os.path.isdir(path):
@@ -233,11 +255,13 @@ def t_fs_read(args):
         out.append(f'{i}: {ln.rstrip()}')
 
     return {
+        'ok': True,
         'path': path,
         'totalLines': len(lines),
         'from': offset,
         'returned': len(sel),
         'content': '\n'.join(out),
+        'backend': 'native',
     }
 
 
@@ -251,6 +275,22 @@ def t_fs_write(args):
     if not ok:
         return _err(reason, path=path, denied=True)
 
+    # VM 模式：写进虚拟机
+    if PERM.is_vm_mode():
+        SM = _vm()
+        if not SM:
+            return _err('smolvm 模块不可用')
+        r = SM.write_file(path, content)
+        if not r.get('ok'):
+            return _err(f"写入失败: {(r.get('stderr') or '')[:200]}",
+                        path=path)
+        try:
+            nb = int((r.get('stdout') or '0').strip())
+        except ValueError:
+            nb = len(content.encode('utf-8'))
+        return {'path': path, 'bytes': nb, 'overwrote': False,
+                'ok': True, 'backend': 'smolvm'}
+
     try:
         parent = os.path.dirname(path)
         if parent:
@@ -263,6 +303,7 @@ def t_fs_write(args):
             'bytes': len(content.encode('utf-8')),
             'overwrote': existed,
             'ok': True,
+            'backend': 'native',
         }
     except OSError as e:
         return _err(f'写入失败: {e}', path=path)
@@ -282,6 +323,45 @@ def t_fs_edit(args):
     ok, reason = PERM.check_write(path)
     if not ok:
         return _err(reason, path=path, denied=True)
+
+    # VM 模式：用 python 在 guest 内做替换（保证唯一性与计数）
+    if PERM.is_vm_mode():
+        import base64 as _b64
+        b_old = _b64.b64encode(old.encode()).decode()
+        b_new = _b64.b64encode(new.encode()).decode()
+        py = (
+            'import base64,io,sys\n'
+            f'p={path!r}\n'
+            f'o=base64.b64decode({b_old!r}).decode()\n'
+            f'n=base64.b64decode({b_new!r}).decode()\n'
+            't=open(p,encoding="utf-8",errors="replace").read()\n'
+            'c=t.count(o)\n'
+            'if c==0: print("NOMATCH"); sys.exit(2)\n'
+            f'ra={bool(replace_all)!r}\n'
+            'if c>1 and not ra: print(f"MULTI:{c}"); sys.exit(3)\n'
+            't2=t.replace(o,n) if ra else t.replace(o,n,1)\n'
+            'open(p,"w",encoding="utf-8",newline="\\n").write(t2)\n'
+            'print("OK:"+(str(c) if ra else "1"))\n'
+        )
+        import shlex as _sh
+        cmd = f'python3 -c {_sh.quote(py)}'
+        r = _vm_exec(cmd, timeout=120)
+        out = (r.get('stdout') or '').strip()
+        err = (r.get('stderr') or '').strip()
+        if 'NOMATCH' in out:
+            return _err('未找到要替换的文本', path=path)
+        if out.startswith('MULTI:'):
+            return _err(f'匹配到 {out.split(":")[1]} 处，不唯一。'
+                        '请提供更长的上下文，或传 all=true 全部替换',
+                        path=path, matches=int(out.split(':')[1]))
+        if not r.get('ok') or not out.startswith('OK:'):
+            return _err(f'替换失败: {(err or out)[:200]}', path=path)
+        try:
+            n_rep = int(out.split(':')[1])
+        except (ValueError, IndexError):
+            n_rep = 1
+        return {'path': path, 'replacements': n_rep, 'ok': True,
+                'backend': 'smolvm'}
 
     if not os.path.exists(path):
         return _err('文件不存在', path=path)
@@ -310,6 +390,7 @@ def t_fs_edit(args):
             'path': path,
             'replacements': cnt if replace_all else 1,
             'ok': True,
+            'backend': 'native',
         }
     except OSError as e:
         return _err(f'写入失败: {e}', path=path)
@@ -324,6 +405,27 @@ def t_fs_glob(args):
     ok, reason = PERM.check_read(base)
     if not ok:
         return _err(reason, base=base, denied=True)
+
+    # VM 模式：用 find 找
+    if PERM.is_vm_mode():
+        # **/*.py → -name '*.py'
+        nm = pattern.split('/')[-1] if '/' in pattern else pattern
+        cmd = (f"find {_shq(base)} -type f -name {_shq(nm)} "
+               f"-not -path '*/.git/*' -not -path '*/node_modules/*' "
+               f"-not -path '*/__pycache__/*' 2>/dev/null | head -500")
+        r = _vm_exec(cmd, timeout=90)
+        files = []
+        pre = base.rstrip('/') + '/'
+        for ln in (r.get('stdout') or '').split('\n'):
+            ln = ln.strip()
+            if not ln:
+                continue
+            files.append(ln[len(pre):] if ln.startswith(pre) else ln)
+        return {'ok': True, 'base': base, 'pattern': pattern,
+                'count': len(files), 'files': files,
+                'truncated': len(files) >= 500,
+                'backend': 'smolvm'}
+
     if not os.path.isdir(base):
         return _err('base 不是目录', base=base)
 
@@ -351,11 +453,13 @@ def t_fs_glob(args):
 
     hits.sort()
     return {
+        'ok': True,
         'base': base,
         'pattern': pattern,
         'count': len(hits),
         'files': hits[:500],
         'truncated': len(hits) >= 500,
+        'backend': 'native',
     }
 
 
@@ -376,6 +480,25 @@ def t_fs_grep(args):
         return _err(reason, base=base, denied=True)
 
     include = str(args.get('include') or '*')
+
+    # VM 模式：用 grep -rn
+    if PERM.is_vm_mode():
+        flags = '-rniE' if args.get('ignore_case') else '-rnE'
+        inc = f' --include={_shq(include)}' if include != '*' else ''
+        cmd = (f'grep {flags}{inc} -- {_shq(pattern)} {_shq(base)} '
+               f'2>/dev/null | head -{MAX_GREP}')
+        r = _vm_exec(cmd, timeout=120)
+        hits = []
+        pre = base.rstrip('/') + '/'
+        for ln in (r.get('stdout') or '').split('\n'):
+            if not ln:
+                continue
+            hits.append(ln[len(pre):] if ln.startswith(pre) else ln)
+        return {'ok': True, 'base': base, 'pattern': pattern,
+                'include': include, 'filesScanned': 0,
+                'count': len(hits), 'matches': hits,
+                'truncated': len(hits) >= MAX_GREP,
+                'backend': 'smolvm'}
     hits = []
     scanned = 0
     for root, dirs, files in os.walk(base):
@@ -406,6 +529,7 @@ def t_fs_grep(args):
             break
 
     return {
+        'ok': True,
         'base': base,
         'pattern': pattern,
         'include': include,
@@ -413,6 +537,7 @@ def t_fs_grep(args):
         'count': len(hits),
         'matches': hits,
         'truncated': len(hits) >= MAX_GREP,
+        'backend': 'native',
     }
 
 
@@ -421,6 +546,34 @@ def t_fs_list(args):
     ok, reason = PERM.check_read(path)
     if not ok:
         return _err(reason, path=path, denied=True)
+
+    # VM 模式：用 ls 解析
+    if PERM.is_vm_mode():
+        r = _vm_exec(f'ls -la --time-style=+%s {_shq(path)} 2>/dev/null',
+                     timeout=60)
+        if not r.get('ok'):
+            return _err('目录不存在或不可读', path=path)
+        items = []
+        for ln in (r.get('stdout') or '').split('\n'):
+            parts = ln.split()
+            if len(parts) < 7 or parts[0].startswith('total'):
+                continue
+            name = ' '.join(parts[6:])
+            if name in ('.', '..'):
+                continue
+            try:
+                items.append({
+                    'name': name,
+                    'dir': parts[0].startswith('d'),
+                    'size': int(parts[4]) if parts[4].isdigit() else 0,
+                    'mtime': int(parts[5]) if parts[5].isdigit() else 0,
+                })
+            except (ValueError, IndexError):
+                continue
+        return {'ok': True, 'path': path,
+                'count': len(items[:MAX_LIST]),
+                'items': items[:MAX_LIST], 'backend': 'smolvm'}
+
     if not os.path.isdir(path):
         return _err('不是目录', path=path)
 
@@ -441,7 +594,8 @@ def t_fs_list(args):
     except OSError as e:
         return _err(f'列目录失败: {e}', path=path)
 
-    return {'path': path, 'count': len(items), 'items': items}
+    return {'ok': True, 'path': path, 'count': len(items),
+            'items': items, 'backend': 'native'}
 
 
 def t_exec(args):
@@ -463,6 +617,74 @@ def t_exec(args):
     if note:
         out['note'] = note
     return out
+
+
+# ══════════ VM 后端 ══════════
+
+def _vm():
+    """取 smolvm 模块（惰性）。"""
+    try:
+        from core import smolvm as SM
+        return SM
+    except ImportError:
+        try:
+            import smolvm as SM
+            return SM
+        except ImportError:
+            return None
+
+
+def _vm_exec(cmd, timeout=60):
+    """在 VM 里跑 shell 命令。"""
+    SM = _vm()
+    if not SM:
+        return _err('smolvm 模块不可用')
+    r = SM.exec_cmd(cmd, timeout=timeout)
+    return r
+
+
+def _vm_read(path, offset=1, limit=0):
+    """VM 内读文件（带行号，与本地版格式一致）。"""
+    # 用 sed 截取，避免整文件传输
+    start = max(1, int(offset))
+    if limit and int(limit) > 0:
+        end = start + int(limit) - 1
+        cmd = (f"wc -l < {_shq(path)} 2>/dev/null; "
+               f"sed -n '{start},{end}p' {_shq(path)} | "
+               f"awk -v s={start} '{{printf \"%d: %s\\n\", s+NR-1, $0}}'")
+    else:
+        cmd = (f"wc -l < {_shq(path)} 2>/dev/null; "
+               f"awk '{{printf \"%d: %s\\n\", NR, $0}}' {_shq(path)}")
+    r = _vm_exec(cmd, timeout=120)
+    if not r.get('ok'):
+        err = (r.get('stderr') or '').strip()
+        if 'No such file' in err:
+            return _err('文件不存在', path=path)
+        return _err(f'读取失败: {err[:200]}', path=path)
+
+    out = r.get('stdout') or ''
+    lines = out.split('\n')
+    total = 0
+    try:
+        total = int(lines[0].strip() or 0)
+    except (ValueError, IndexError):
+        pass
+    body = '\n'.join(lines[1:]).rstrip('\n')
+    if total == 0 and not body:
+        return _err('文件为空或不存在', path=path)
+    return {
+        'ok': True,
+        'path': path,
+        'totalLines': total,
+        'from': start,
+        'content': body[:MAX_READ],
+        'backend': 'smolvm',
+    }
+
+
+def _shq(s):
+    """shell 单引号。"""
+    return "'" + str(s).replace("'", "'\\''") + "'"
 
 
 HANDLERS = {

@@ -234,15 +234,39 @@ class VMExecutor(BaseExecutor):
 
 # ══════════ 工厂 ══════════
 
-_EXECUTORS = {
-    'native': NativeExecutor,
-    'vm': VMExecutor,
-}
+def _load_smolvm():
+    """惰性加载 smolvm 执行器（避免未部署时报错）。"""
+    try:
+        from core.executor_smolvm import SmolvmExecutor
+        return SmolvmExecutor
+    except ImportError:
+        try:
+            from executor_smolvm import SmolvmExecutor
+            return SmolvmExecutor
+        except ImportError:
+            return None
+
+
+def _executors():
+    """可用的执行器表。vm 后端优先 smolvm，SSH 版留作兼容。"""
+    t = {'native': NativeExecutor}
+    sm = _load_smolvm()
+    if sm is not None:
+        t['vm'] = sm
+    else:
+        t['vm'] = VMExecutor
+    return t
+
+
+_EXECUTORS = {}
 
 
 def get(mode=None):
     """按模式取执行器。mode 省略则读当前配置。"""
     mode = mode or MODE.current()
+    if not _EXECUTORS:
+        _EXECUTORS.update(_executors())
+
     cls = _EXECUTORS.get(mode, NativeExecutor)
     ex = cls()
     # VM 不可用时自动回退 native，保证业务不中断
@@ -261,6 +285,8 @@ def describe():
         'note': note,
         'executors': {},
     }
+    if not _EXECUTORS:
+        _EXECUTORS.update(_executors())
     for name, cls in _EXECUTORS.items():
         try:
             e = cls()
