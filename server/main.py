@@ -208,6 +208,8 @@ GLASSBOX_ALIAS = f'aspnmy/glassbox-{BUILD_DATE}'
 _DB_WRITE_LOCK = threading.Lock()
 
 
+_STARTED_AT = time.time()
+
 STATS = {
     'requests': 0, 'toolsBefore': 0, 'toolsAfter': 0,
     'bytesBefore': 0, 'bytesAfter': 0,
@@ -1031,6 +1033,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/version':
+            self.handle_version()
         elif p == '/admin/toolset':
             self.handle_toolset()
         elif p == '/admin/tool/list':
@@ -1484,6 +1488,55 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200 if r['ok'] else 500, r)
             else:
                 self.send_json(200, DEPS.describe())
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 运行时版本自证 ──
+    def handle_version(self):
+        """GET /admin/version —— 运行时版本自证。
+
+        这是自进化协议的硬要求：唯一能证明「真的换上了新版本」的证据。
+        重启前后对比 gitSha + startedAt，即可判断是否真换了版本。
+        """
+        try:
+            import subprocess
+
+            def _git(*a):
+                try:
+                    r = subprocess.run(
+                        ['git'] + list(a), cwd=_ROOT,
+                        capture_output=True, text=True, timeout=15,
+                        encoding='utf-8', errors='replace')
+                    return (r.stdout or '').strip() if r.returncode == 0 else ''
+                except Exception:
+                    return ''
+
+            sha = _git('rev-parse', 'HEAD')
+            branch = _git('rev-parse', '--abbrev-ref', 'HEAD')
+            dirty = bool(_git('status', '--porcelain'))
+            live_sha = _git('rev-parse', 'selfevo-live^{commit}')
+
+            # 进程启动时长
+            try:
+                import psutil  # noqa: F401
+                uptime = None
+            except ImportError:
+                uptime = int(time.time() - _STARTED_AT)
+
+            self.send_json(200, {
+                'ok': True,
+                'gitSha': sha[:12],
+                'gitShaFull': sha,
+                'branch': branch,
+                'dirty': dirty,
+                'liveTagSha': live_sha[:12] if live_sha else '',
+                'pid': os.getpid(),
+                'startedAt': int(_STARTED_AT),
+                'uptimeSec': uptime,
+                'pythonVersion': sys.version.split()[0],
+                'buildDate': read_build_date(),
+            })
         except Exception as e:
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})

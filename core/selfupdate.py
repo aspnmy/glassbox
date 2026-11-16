@@ -149,29 +149,83 @@ def _check_syntax(path):
 
 
 def _check_import(rel, path):
-    """在子进程里尝试 import（不污染当前进程）。"""
+    """在子进程里尝试 import（不污染当前进程）。
+
+    三个坑：
+      1. staging 只含被改文件，没有整包 → 造影子树
+      2. 本机有同名标准模块（server）会抢先 → 影子树路径必须最前
+      3. '' 作为 sys.path 项依赖 cwd，Windows 短路径下失效
+         → 用 realpath 后的绝对路径，且显式 chdir
+
+    实现：复制项目骨架到临时目录 → 覆盖暂存文件 →
+    子进程 chdir 到影子树、把 realpath(shadow) 放 sys.path 首位 → import
+    """
     mod = rel[:-3].replace('/', '.')
-    # 让子进程用 staging 目录优先
-    code = (
-        'import sys, importlib\n'
-        f'sys.path.insert(0, {STAGING!r})\n'
-        f'sys.path.insert(0, {_proj()!r})\n'
-        f'importlib.import_module({mod!r})\n'
-        'print("IMPORT_OK")\n'
-    )
+    pkg = rel.split('/')[0]
+
+    import tempfile
+    shadow = tempfile.mkdtemp(prefix='gbv_')
     try:
+        SKIP = {'__pycache__', '.git', '.glassbox', 'smolvm',
+                'node_modules', 'docs', 'tests'}
+        for name in os.listdir(_proj()):
+            if name in SKIP:
+                continue
+            src = os.path.join(_proj(), name)
+            dst = os.path.join(shadow, name)
+            try:
+                if os.path.isdir(src):
+                    shutil.copytree(
+                        src, dst,
+                        ignore=shutil.ignore_patterns(
+                            '__pycache__', '*.pyc'))
+                elif name.endswith('.py'):
+                    shutil.copy2(src, dst)
+            except OSError:
+                continue
+
+        for r2 in staged_files():
+            sp = os.path.join(STAGING, r2)
+            dp = os.path.join(shadow, r2)
+            os.makedirs(os.path.dirname(dp) or shadow, exist_ok=True)
+            shutil.copy2(sp, dp)
+
+        runner = os.path.join(shadow, '_gb_verify_runner.py')
+        with open(runner, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(
+                'import os, sys, importlib\n'
+                'SHADOW = os.path.dirname(os.path.abspath(__file__))\n'
+                'os.chdir(SHADOW)\n'
+                'p = [SHADOW]\n'
+                'for x in sys.path:\n'
+                '    if not x:\n'
+                '        continue\n'
+                '    try:\n'
+                '        if os.path.realpath(x) == os.path.realpath(SHADOW):\n'
+                '            continue\n'
+                '    except OSError:\n'
+                '        pass\n'
+                '    p.append(x)\n'
+                'sys.path = p\n'
+                'importlib.import_module(%r)\n' % mod +
+                'print("IMPORT_OK")\n')
+
+        env = dict(os.environ)
+        env.pop('PYTHONPATH', None)
         r = subprocess.run(
-            [sys.executable, '-c', code], capture_output=True, text=True,
-            timeout=45, encoding='utf-8', errors='replace',
-            cwd=_proj())
+            [sys.executable, runner], capture_output=True, text=True,
+            timeout=60, encoding='utf-8', errors='replace',
+            cwd=shadow, env=env)
         if 'IMPORT_OK' in (r.stdout or ''):
             return True, ''
-        err = (r.stderr or '').strip()
-        return False, err[-500:]
+        return False, (r.stderr or '').strip()[-600:]
     except subprocess.TimeoutExpired:
-        return False, 'import 超时 45s'
+        return False, 'import 超时 60s'
     except Exception as e:
-        return False, f'{type(e).__name__}: {e}'
+        return False, '%s: %s' % (type(e).__name__, e)
+    finally:
+        shutil.rmtree(shadow, ignore_errors=True)
+
 
 
 def verify():
@@ -239,10 +293,13 @@ def backup():
             shutil.copy2(src, dst)
             saved.append(rel)
 
+    # 记录「新增文件」：线上原本不存在，回滚时要删掉
+    created = [r for r in files if r not in saved]
     with open(os.path.join(d, '_manifest.json'), 'w',
               encoding='utf-8') as f:
         json.dump({'files': files, 'backed': saved,
-                   'time': time.time()}, f, ensure_ascii=False, indent=1)
+                   'created': created, 'time': time.time()},
+                  f, ensure_ascii=False, indent=1)
 
     # 只留最近 N 份
     _prune_backups()
@@ -379,7 +436,17 @@ def rollback(version=None):
     if not os.path.isdir(d):
         return {'ok': False, 'error': f'备份不存在: {ver}'}
 
+    # 读 manifest，拿到「新增文件」列表——回滚要删掉它们
+    created = []
+    try:
+        with open(os.path.join(d, '_manifest.json'),
+                  encoding='utf-8') as f:
+            created = json.load(f).get('created') or []
+    except (OSError, json.JSONDecodeError):
+        pass
+
     restored = []
+    removed = []
     for root, _dd, files in os.walk(d):
         for f in files:
             if f == '_manifest.json':
@@ -388,14 +455,27 @@ def rollback(version=None):
             rel = os.path.relpath(src, d).replace('\\', '/')
             dst = os.path.join(_proj(), rel)
             try:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.makedirs(os.path.dirname(dst) or _proj(),
+                            exist_ok=True)
                 shutil.copy2(src, dst)
                 restored.append(rel)
             except OSError as e:
                 return {'ok': False,
-                        'error': f'{rel}: {e}', 'restored': restored}
+                        'error': '%s: %s' % (rel, e),
+                        'restored': restored}
 
-    return {'ok': True, 'version': ver, 'restored': restored}
+    # 删除本次新增的文件（备份里没有的）
+    for rel in created:
+        dst = os.path.join(_proj(), rel)
+        if os.path.exists(dst):
+            try:
+                os.remove(dst)
+                removed.append(rel)
+            except OSError:
+                pass
+
+    return {'ok': True, 'version': ver, 'restored': restored,
+            'removed': removed}
 
 
 # ══════════ 一站式：verify → backup → apply → restart → 失败回滚 ══════════
