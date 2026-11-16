@@ -1,4 +1,126 @@
 
+
+// ══════════ 工具目录（可选环节）══════════
+async function loadToolset(){
+  try{
+    var r = await fetch('/admin/config');
+    var d = await r.json();
+    var g = (d.governance || d.config && d.config.governance) || {};
+    if($('ts_url'))   $('ts_url').value   = g.toolsetUrl || '';
+    if($('ts_sk'))    $('ts_sk').value    = g.toolsetSk || '';
+    if($('ts_cache')) $('ts_cache').value = g.toolsetCacheSec || 3600;
+    if(g.toolsetUrl) tsTest(true);
+    else tsRenderState(false, '未配置（不启用）');
+  }catch(e){}
+}
+
+function tsRenderState(on, text){
+  var el = $('ts_state');
+  if(!el) return;
+  el.innerHTML = on
+    ? '<span style="color:var(--ok)">\u2713 ' + text + '</span>'
+    : '<span style="color:var(--fg-dim)">' + text + '</span>';
+}
+
+async function tsTest(silent){
+  var msg = $('ts_msg');
+  var list = $('ts_list');
+  var url = ($('ts_url').value || '').trim();
+  var sk = ($('ts_sk').value || '').trim();
+  var cache = parseInt($('ts_cache').value || '3600', 10);
+
+  // 先存配置
+  try{
+    await fetch('/admin/config', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({governance:{
+        toolsetUrl: url, toolsetSk: sk, toolsetCacheSec: cache,
+        toolsetEnabled: true
+      }})
+    });
+  }catch(e){}
+
+  if(!url){
+    tsRenderState(false, '未配置（不启用）');
+    if(msg) msg.innerHTML = '<span style="color:var(--fg-dim)">'
+      + '留空即不启用，ChatUI 只用内置 7 个工具</span>';
+    if(list) list.innerHTML = '';
+    return;
+  }
+
+  if(msg && !silent) msg.innerHTML = '<span style="color:var(--warn)">'
+    + '\u62c9\u53d6\u4e2d\u2026</span>';
+
+  try{
+    var r = await fetch('/admin/toolset');
+    var d = await r.json();
+
+    if(!d.ok){
+      tsRenderState(false, '拉取失败');
+      if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 '
+        + escHtml(d.error || '') + '</span>';
+      return;
+    }
+    if(!d.enabled){
+      tsRenderState(false, d.note || '未启用');
+      if(msg) msg.innerHTML = '<span style="color:var(--fg-dim)">'
+        + escHtml(d.note || '') + '</span>';
+      return;
+    }
+
+    tsRenderState(true, d.count + ' 个工具');
+    if(msg) msg.innerHTML = '<span style="color:var(--ok)">\u2713 '
+      + '\u62c9\u53d6\u6210\u529f\uff1a' + d.count + ' \u4e2a\u76ee\u5f55\u9879'
+      + (d.cached ? '\uff08\u7f13\u5b58\uff09' : '')
+      + '</span>';
+
+    // 吸收进本地执行表
+    var absorbed = 0, known = 0;
+    (d.tools || []).forEach(function(t){
+      if(CHAT_EXEC[t.name]){ known++; return; }
+      if(absorbTool(t)) absorbed++;
+    });
+
+    if(list){
+      var html = '';
+      (d.tools || []).slice(0, 60).forEach(function(t){
+        var local = !!CHAT_EXEC[t.name];
+        html += '<div style="margin:2px 0">'
+          + '<span style="color:' + (local ? 'var(--ok)' : 'var(--fg-dark)') + '">'
+          + (local ? '\u2713' : '\u25cb') + '</span> '
+          + escHtml(t.name)
+          + ' <span style="color:var(--fg-dim)">'
+          + escHtml((t.description || '').slice(0, 50)) + '</span></div>';
+      });
+      if((d.tools || []).length > 60){
+        html += '<div style="color:var(--fg-dim);margin-top:4px">'
+          + '\u2026\u5171 ' + d.tools.length + ' \u4e2a</div>';
+      }
+      html += '<div style="margin-top:8px;color:var(--fg-mute)">'
+        + '\u672c\u5730\u5df2\u5b9e\u73b0 ' + known + ' \u4e2a\uff0c'
+        + '\u65b0\u5438\u6536 ' + absorbed + ' \u4e2a\uff0c'
+        + '\u5176\u4f59\u9700\u5176\u4ed6 agent \u6267\u884c</div>';
+      list.innerHTML = html;
+    }
+  }catch(e){
+    tsRenderState(false, '异常');
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 '
+      + escHtml(e.message) + '</span>';
+  }
+}
+
+async function tsClear(){
+  var msg = $('ts_msg');
+  try{
+    await fetch('/admin/toolset', {cache:'no-store'});
+    if(msg) msg.innerHTML = '<span style="color:var(--fg-dim)">'
+      + '\u5df2\u91cd\u65b0\u62c9\u53d6\uff08\u7f13\u5b58\u6709\u6548\u671f'
+      + '\u5185\u4e0d\u4f1a\u91cd\u590d\u8bf7\u6c42\uff09</span>';
+    tsTest(true);
+  }catch(e){}
+}
+
+
 // ══════════ 权限模式 ══════════
 var PM_DATA = null;
 
@@ -934,6 +1056,7 @@ function switchTab(name){
   if(name === 'runtime') setTimeout(loadRuntime, 60);
   if(name === 'chat') setTimeout(chatLoad, 60);
   if(name === 'permissions') setTimeout(loadPermissions, 60);
+  if(name === 'toolset') setTimeout(loadToolset, 60);
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === name);
   });
@@ -2026,6 +2149,208 @@ async function doRestart(){
 }
 load();
 
+
+// ══════════ Chat 工具定义（内嵌客户端自己提供）══════════
+// 不放后端下发：Chat UI 要能独立工作，工具能力属于客户端自身
+
+// ══════════ 自更新工具（AI 改自己代码的唯一通道）══════════
+var SELF_TOOLS = [
+  {type:'function', function:{
+    name:'self_stage',
+    description:'把新代码写入副本（不改线上）。修改本项目源码的第一步。' +
+                '源码禁止 fs_write 直接改，必须走 stage→verify→apply。',
+    parameters:{type:'object', properties:{
+      path:{type:'string', description:'项目内相对路径，如 server/main.py'},
+      content:{type:'string', description:'完整新内容'}
+    }, required:['path','content']}
+  }},
+  {type:'function', function:{
+    name:'self_verify',
+    description:'校验已暂存副本：Python 语法 + import 测试。不通过则线上零影响。',
+    parameters:{type:'object', properties:{}}
+  }},
+  {type:'function', function:{
+    name:'self_apply',
+    description:'应用暂存改动：备份→原子替换→重启→健康检查。' +
+                '失败自动回滚。这是让改动生效的唯一方式。',
+    parameters:{type:'object', properties:{
+      restart:{type:'boolean', description:'是否重启服务，默认 true'},
+      wait:{type:'integer', description:'健康检查等待秒数，默认 45'}
+    }}
+  }},
+  {type:'function', function:{
+    name:'self_rollback',
+    description:'回滚到指定备份版本（默认最新）并重启。',
+    parameters:{type:'object', properties:{
+      version:{type:'string', description:'备份版本号'}
+    }}
+  }},
+  {type:'function', function:{
+    name:'self_status',
+    description:'查看自更新状态：待应用副本、历史备份、服务健康。',
+    parameters:{type:'object', properties:{}}
+  }}
+];
+
+var CHAT_TOOLS = [
+  {type:'function', function:{
+    name:'fs_read',
+    description:'读取文本文件，返回带行号的文本。路径可相对工作区。',
+    parameters:{type:'object', properties:{
+      path:{type:'string', description:'文件路径'},
+      offset:{type:'integer', description:'起始行号，从 1 开始'},
+      limit:{type:'integer', description:'最多读多少行'}
+    }, required:['path']}
+  }},
+  {type:'function', function:{
+    name:'fs_write',
+    description:'创建或完全覆盖文本文件。父目录自动创建。',
+    parameters:{type:'object', properties:{
+      path:{type:'string', description:'文件路径'},
+      content:{type:'string', description:'完整内容'}
+    }, required:['path','content']}
+  }},
+  {type:'function', function:{
+    name:'fs_edit',
+    description:'把文件中一段文本替换成另一段。匹配必须唯一，否则报错。',
+    parameters:{type:'object', properties:{
+      path:{type:'string', description:'文件路径'},
+      old:{type:'string', description:'被替换的原文'},
+      new:{type:'string', description:'替换后的内容'},
+      all:{type:'boolean', description:'是否替换所有匹配'}
+    }, required:['path','old','new']}
+  }},
+  {type:'function', function:{
+    name:'fs_glob',
+    description:'按通配符查找文件，如 **/*.py 或 *.md。返回路径列表。',
+    parameters:{type:'object', properties:{
+      pattern:{type:'string', description:'通配模式，支持 ** 递归'},
+      base:{type:'string', description:'起始目录，默认工作区'}
+    }, required:['pattern']}
+  }},
+  {type:'function', function:{
+    name:'fs_grep',
+    description:'按正则搜索文件内容，返回 文件:行号:内容。',
+    parameters:{type:'object', properties:{
+      pattern:{type:'string', description:'正则表达式'},
+      path:{type:'string', description:'搜索目录，默认工作区'},
+      include:{type:'string', description:'文件名过滤，如 *.py'},
+      ignore_case:{type:'boolean'}
+    }, required:['pattern']}
+  }},
+  {type:'function', function:{
+    name:'fs_list',
+    description:'列出目录内容（名称/类型/大小/修改时间）。',
+    parameters:{type:'object', properties:{
+      path:{type:'string', description:'目录路径，默认工作区'}
+    }}
+  }},
+  {type:'function', function:{
+    name:'exec',
+    description:'执行一条 shell 命令，返回 stdout/stderr/退出码。' +
+                '普通模式限工作区内且禁装包；专家模式可在任意目录执行。',
+    parameters:{type:'object', properties:{
+      command:{type:'string', description:'要执行的命令'},
+      cwd:{type:'string', description:'工作目录'},
+      timeout:{type:'integer', description:'超时秒数，默认 60'}
+    }, required:['command']}
+  }}
+];
+
+
+// ══════════ 工具吸收机制 ══════════
+// 原理：网关只提供「目录」（名字 + 摘要 + 参数名），没有工具本体。
+// 客户端拿到目录后，如果自己没实现，就按 schema 自己构建一个，
+// 注册进本地执行表 —— 这叫「吸收」。
+//
+// 这样即使网关没有 tool 接口、或换成别人的网关，
+// ChatUI 依然能用自己内置的这 7 个工具工作。
+
+// 本地执行表：name → {fn, schema}
+var CHAT_EXEC = {};
+
+// 注册内置工具（本体）
+function registerBuiltin(name, fn, schema){
+  CHAT_EXEC[name] = {fn: fn, schema: schema, origin: 'builtin'};
+}
+
+// 从网关目录吸收一个工具（本体是本地实现，schema 来自目录）
+function absorbTool(meta){
+  var n = meta && meta.name;
+  if(!n || CHAT_EXEC[n]) return false;      // 已有则不覆盖
+  // 只吸收本地能实现的
+  var impl = BUILTIN_IMPL[n];
+  if(!impl) return false;
+  CHAT_EXEC[n] = {
+    fn: impl,
+    schema: {
+      type: 'function',
+      function: {
+        name: n,
+        description: meta.description || '',
+        parameters: meta.parameters || {type:'object',properties:{}}
+      }
+    },
+    origin: 'absorbed'
+  };
+  return true;
+}
+
+// 本地能实现的工具本体（真正干活的代码）
+var BUILTIN_IMPL = {
+  fs_read:  function(a){ return toolExec('fs_read', a); },
+  fs_write: function(a){ return toolExec('fs_write', a); },
+  fs_edit:  function(a){ return toolExec('fs_edit', a); },
+  fs_glob:  function(a){ return toolExec('fs_glob', a); },
+  fs_grep:  function(a){ return toolExec('fs_grep', a); },
+  fs_list:  function(a){ return toolExec('fs_list', a); },
+  exec:     function(a){ return toolExec('exec', a); },
+  self_stage:    function(a){ return toolExec('self_stage', a); },
+  self_verify:   function(a){ return toolExec('self_verify', a); },
+  self_apply:    function(a){ return toolExec('self_apply', a); },
+  self_rollback: function(a){ return toolExec('self_rollback', a); },
+  self_status:   function(a){ return toolExec('self_status', a); },
+};
+
+// 初始化：注册全部内置
+function initTools(){
+  CHAT_TOOLS.forEach(function(t){
+    var n = t.function.name;
+    if(BUILTIN_IMPL[n]) registerBuiltin(n, BUILTIN_IMPL[n], t);
+  });
+  SELF_TOOLS.forEach(function(t){
+    var n = t.function.name;
+    if(BUILTIN_IMPL[n]) registerBuiltin(n, BUILTIN_IMPL[n], t);
+  });
+}
+
+// 当前可用的工具 schema 列表（发给模型）
+function activeToolSchemas(){
+  var out = [];
+  Object.keys(CHAT_EXEC).forEach(function(n){
+    out.push(CHAT_EXEC[n].schema);
+  });
+  return out;
+}
+
+// 执行一个工具调用（统一入口，权限与安全在服务端）
+async function toolExec(name, args, sessionId){
+  var r = await fetch('/admin/tool/exec', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      name: name, args: args || {},
+      session_id: sessionId || CHAT.cur
+    })
+  });
+  return await r.json();
+}
+
+// 是否让服务端 forward 代执行核心工具（推荐 true，享受治理）
+// false 时由前端逐个调 /admin/tool/exec（纯前端回环）
+var CHAT_SERVER_EXEC = true;
+var CHAT_MAX_ROUNDS = 6;
+
 // ══════════ 对话调试 ══════════
 var CHAT = {
   sessions: [],       // [{id, title, messages:[{role,content,stats}]}]
@@ -2186,7 +2511,9 @@ async function chatSend(){
   var s = chatCurSession();
   if(!s) return;
 
-  // 追加用户消息
+  // 确保工具已注册
+  initTools();
+
   s.messages.push({role: 'user', content: text});
   if(s.title === '\u65b0\u4f1a\u8bdd'){
     s.title = text.slice(0, 18) + (text.length > 18 ? '\u2026' : '');
@@ -2194,82 +2521,138 @@ async function chatSend(){
   input.value = '';
   chatSave(); chatRenderSessions(); chatRender();
 
-  // 占位助手消息
-  var ai = {role: 'assistant', content: '', streaming: true, stats: null};
-  s.messages.push(ai);
-  chatRender();
   chatSetBusy(true);
+  var t0 = Date.now();
 
-  // 构造请求
+  try{
+    await chatLoop(s, t0);
+  }catch(e){
+    var last = s.messages[s.messages.length - 1];
+    if(last && last.role === 'assistant'){
+      last.streaming = false;
+      if(e.name === 'AbortError') last.content += '\n\n[\u5df2\u4e2d\u6b62]';
+      else last.content = last.content || ('\u5f02\u5e38: ' + e.message);
+    }
+    chatRender();
+  }finally{
+    CHAT.abort = null;
+    chatSetBusy(false);
+    chatSave();
+  }
+}
+
+// ══════════ 工具回环（客户端自己驱动）══════════
+// 会话起点是 ChatUI，所以终点也在 ChatUI，执行者也是 ChatUI。
+// 服务端只做治理；tool_calls 全部回到这里，由本地执行表分发。
+async function chatLoop(s, t0){
   var model = ($('chat_model').value || '').trim();
   var maxTok = parseInt(($('chat_max').value || '2000'), 10) || 2000;
 
-  var msgs = s.messages
-    .filter(function(m){ return !m.streaming && m.content; })
-    .map(function(m){ return {role: m.role, content: m.content}; });
+  for(var round = 1; round <= CHAT_MAX_ROUNDS; round++){
+    // 组装请求：只带对话消息（工具调用结果已在里面）
+    var msgs = s.messages
+      .filter(function(m){
+        return !m.streaming && (m.content || m.tool_calls);
+      })
+      .map(function(m){
+        var o = {role: m.role, content: m.content || ''};
+        if(m.tool_calls) o.tool_calls = m.tool_calls;
+        if(m.tool_call_id){
+          o.tool_call_id = m.tool_call_id;
+          delete o.tool_calls;
+        }
+        return o;
+      });
 
-  var body = {
-    messages: msgs,
-    max_tokens: maxTok,
-    stream: true,
-    stream_options: {include_usage: true}
-  };
-  if(model) body.model = model;
+    var body = {
+      messages: msgs,
+      tools: activeToolSchemas(),
+      max_tokens: maxTok,
+      stream: true,
+      stream_options: {include_usage: true}
+    };
+    if(model) body.model = model;
 
-  var t0 = Date.now();
-  CHAT.abort = new AbortController();
+    // 占位助手消息
+    var ai = {role: 'assistant', content: '', streaming: true,
+              stats: null, tool_calls: null};
+    s.messages.push(ai);
+    chatRender();
 
-  try{
-    var r = await fetch('/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        // 显式会话 ID：服务端据此隔离历史，不靠指纹推断
-        'X-GlassBox-Session': CHAT.cur,
-        'X-GlassBox-Client': 'glassbox-chat-ui'
-      },
-      body: JSON.stringify(body),
-      signal: CHAT.abort.signal
-    });
-
-    if(!r.ok){
-      var etext = await r.text();
-      ai.content = '\u8bf7\u6c42\u5931\u8d25 (' + r.status + '):\n' + etext.slice(0, 500);
+    CHAT.abort = new AbortController();
+    var r;
+    try{
+      r = await fetch('/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-GlassBox-Session': CHAT.cur,
+          'X-GlassBox-Client': 'glassbox-chat-ui',
+          // ★ 声明客户端自执行：服务端不要抢 tool_calls
+          'X-GlassBox-Client-Exec': '1'
+        },
+        body: JSON.stringify(body),
+        signal: CHAT.abort.signal
+      });
+    }catch(e){
       ai.streaming = false;
-      chatRender(); chatSetBusy(false); chatSave();
+      ai.content = (e.name === 'AbortError') ? '[\u5df2\u4e2d\u6b62]'
+                                             : ('\u8bf7\u6c42\u5931\u8d25: ' + e.message);
+      chatRender();
       return;
     }
 
+    if(!r.ok){
+      var et = await r.text();
+      ai.streaming = false;
+      ai.content = '\u8bf7\u6c42\u5931\u8d25 (' + r.status + '):\n' + et.slice(0, 500);
+      chatRender();
+      return;
+    }
+
+    // ── 解析流 ──
     var reader = r.body.getReader();
     var dec = new TextDecoder();
     var buf = '';
     var usage = null;
     var finish = null;
+    var tcBuf = {};        // index → {id, name, args}
 
     while(true){
-      var chunk = await reader.read();
-      if(chunk.done) break;
-      buf += dec.decode(chunk.value, {stream: true});
+      var ch;
+      try{ ch = await reader.read(); }catch(e){ break; }
+      if(ch.done) break;
+      buf += dec.decode(ch.value, {stream: true});
+      var ls = buf.split('\n');
+      buf = ls.pop();
 
-      var lines = buf.split('\n');
-      buf = lines.pop();
-
-      for(var i = 0; i < lines.length; i++){
-        var ln = lines[i].trim();
-        if(!ln || !ln.startsWith('data:')) continue;
-        var payload = ln.slice(5).trim();
-        if(payload === '[DONE]') continue;
+      for(var i = 0; i < ls.length; i++){
+        var ln = ls[i].trim();
+        if(!ln || ln.indexOf('data:') !== 0) continue;
+        var pl = ln.slice(5).trim();
+        if(pl === '[DONE]') continue;
         var ev;
-        try{ ev = JSON.parse(payload); }catch(e){ continue; }
+        try{ ev = JSON.parse(pl); }catch(e){ continue; }
 
-        var ch = (ev.choices || [])[0] || {};
-        var delta = ch.delta || {};
-        if(delta.content){
-          ai.content += delta.content;
-          // 节流渲染
+        var c0 = (ev.choices || [])[0] || {};
+        var d0 = c0.delta || {};
+        if(d0.content){
+          ai.content += d0.content;
           if(ai.content.length % 12 === 0) chatRender();
         }
-        if(ch.finish_reason) finish = ch.finish_reason;
+        // 累积 tool_calls（流式分片）
+        if(d0.tool_calls){
+          d0.tool_calls.forEach(function(tc){
+            var ix = tc.index != null ? tc.index : 0;
+            if(!tcBuf[ix]) tcBuf[ix] = {id:'', name:'', args:''};
+            if(tc.id) tcBuf[ix].id = tc.id;
+            if(tc.function){
+              if(tc.function.name) tcBuf[ix].name += tc.function.name;
+              if(tc.function.arguments) tcBuf[ix].args += tc.function.arguments;
+            }
+          });
+        }
+        if(c0.finish_reason) finish = c0.finish_reason;
         if(ev.usage) usage = ev.usage;
       }
     }
@@ -2282,29 +2665,75 @@ async function chatSend(){
         governed: true
       };
     }
-    var ms = Date.now() - t0;
-    var stat = $('chatStat');
-    if(stat){
-      stat.textContent = '\u5b8c\u6210 \u00b7 ' + (ms/1000).toFixed(1) + 's'
-        + (usage ? ' \u00b7 prompt ' + usage.prompt_tokens
-                 + ' / completion ' + usage.completion_tokens : '');
+
+    var tcs = Object.keys(tcBuf).map(function(k){
+      var v = tcBuf[k];
+      return {id: v.id || ('call_' + k), name: v.name,
+              args: v.args, index: k};
+    }).filter(function(t){ return t.name; });
+
+    // 没有工具调用 → 结束
+    if(!tcs.length){
+      chatRender();
+      var stat = $('chatStat');
+      if(stat){
+        stat.textContent = '\u5b8c\u6210 \u00b7 '
+          + ((Date.now() - t0)/1000).toFixed(1) + 's'
+          + (usage ? ' \u00b7 prompt ' + usage.prompt_tokens
+                   + ' / completion ' + usage.completion_tokens : '');
+      }
+      return;
     }
-    chatRender(); chatSave();
-  }catch(e){
-    ai.streaming = false;
-    if(e.name === 'AbortError'){
-      ai.content += '\n\n[\u5df2\u4e2d\u6b62]';
-    }else{
-      ai.content = ai.content || ('\u8bf7\u6c42\u5f02\u5e38: ' + e.message);
+
+    // ── 执行工具（ChatUI 自己执行，服务端只提供执行端点）──
+    ai.tool_calls = tcs.map(function(t){
+      return {id: t.id, type: 'function',
+              function: {name: t.name, arguments: t.args || '{}'}};
+    });
+    chatRender();
+
+    for(var k = 0; k < tcs.length; k++){
+      var tc = tcs[k];
+      var args = {};
+      try{ args = JSON.parse(tc.args || '{}'); }catch(e){ args = {}; }
+
+      // 显示「正在调用」
+      var note = {role: 'tool', content: '', tool_call_id: tc.id,
+                  streaming: true, toolName: tc.name};
+      s.messages.push(note);
+      chatRender();
+
+      var res;
+      try{
+        var exec = CHAT_EXEC[tc.name];
+        if(!exec){
+          res = {ok: false, result: {error:
+            '\u672c\u5730\u672a\u6ce8\u518c\u8be5\u5de5\u5177: ' + tc.name}};
+        }else{
+          res = await exec.fn(args);
+        }
+      }catch(e){
+        res = {ok: false, result: {error: e.message}};
+      }
+
+      // 回填结果
+      note.streaming = false;
+      note.content = JSON.stringify(res.result || res).slice(0, 8000);
+      note.toolOk = !!res.ok;
+      note.toolMs = res.ms;
+      chatRender();
     }
-    chatRender(); chatSave();
-  }finally{
-    CHAT.abort = null;
-    chatSetBusy(false);
+
+    // 继续下一轮（模型看到工具结果）
+    if(round === CHAT_MAX_ROUNDS){
+      s.messages.push({role: 'system',
+        content: '\u5de5\u5177\u8c03\u7528\u5df2\u8fbe\u4e0a\u9650\uff0c'
+               + '\u8bf7\u7acb\u5373\u57fa\u4e8e\u73b0\u6709\u4fe1\u606f'
+               + '\u7ed9\u51fa\u5b8c\u6574\u56de\u7b54\u3002'});
+    }
   }
 }
 
-// 键盘：Ctrl+Enter 发送
 document.addEventListener('DOMContentLoaded', function(){
   var ta = $('chat_input');
   if(ta){

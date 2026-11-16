@@ -112,7 +112,26 @@ DEFAULTS = {
     },
     'governance': {
         'preset': 'all',
-        'toolsMode': 'summary',   # summary | off
+        'toolsMode': 'summary',
+        # ── 工具目录（可选，留空=不启用）──
+        # 本局域网 llm-gw 承担 N+1 个 agent 的业务转发，每个 agent
+        # 有自己的工具集。从网关拉「目录」（只有名字+摘要+参数名，
+        # 无工具本体）就是「众人拾柴」：不同 agent 的工具互相可见，
+        # 客户端按 schema 自己吸收注册成本地工具。
+        #
+        # 但这不是所有用户都有的能力 —— 单机用户没有这种网关。
+        # 所以留空即不启用，ChatUI 只用自己内置的 7 个工具。
+        'toolsetUrl': '',
+        'toolsetSk': '',
+        'toolsetCacheSec': 3600,
+        'toolsetEnabled': True,
+        # 没有自己网关时用 GitHub 上的公共目录（本项目维护）
+        # 留空 = 不启用任何目录，ChatUI 只用内置工具
+        'toolsetFallbackUrl':
+            'https://raw.githubusercontent.com/aspnmy/glassbox/'
+            'main/catalog/tools.json',
+        # 是否允许回退到公共目录（内网用户可关，只用内部网关）
+        'toolsetAllowFallback': True,   # summary | off
         'promptMode': 'clean',    # clean | off
         # ── 系统提示词治理（关键：省 token + 保前缀缓存）──
         'systemMode': 'replace',      # replace | extract | keep

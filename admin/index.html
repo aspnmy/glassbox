@@ -31,6 +31,7 @@
     <button class="side-item" data-tab="rag" onclick="switchTab('rag')" title="RAG 数据"><span class="si-icon">🗂</span><span class="si-label">RAG 数据</span></button>
     <button class="side-item" data-tab="runtime" onclick="switchTab('runtime')" title="运行环境"><span class="si-icon">🖥</span><span class="si-label">运行环境</span></button>
     <button class="side-item" data-tab="permissions" onclick="switchTab('permissions')" title="权限模式"><span class="si-icon">🔐</span><span class="si-label">权限模式</span></button>
+    <button class="side-item" data-tab="toolset" onclick="switchTab('toolset')" title="工具目录"><span class="si-icon">🧰</span><span class="si-label">工具目录</span></button>
   </nav>
   <div id="sideFoot">
     <button class="side-item" onclick="toggleTheme()" title="切换明暗主题">
@@ -758,6 +759,52 @@
   · 工作区根目录不可删除<br>
   · 每次工具调用都记审计日志
 </div>
+
+<h2>⑨ 工具目录 <span class="tag">可选，多 agent 共享</span></h2>
+<div class="hint" style="border-left:2px solid var(--accent);padding-left:12px">
+  本局域网 llm-gw 承担 <b>N+1 个 agent</b> 的业务转发，每个 agent 有自己的工具。
+  从网关拉「目录」（只有名字 + 摘要 + 参数名，<b>没有工具本体</b>），
+  客户端按 schema 自己构建并注册 —— 这就是「众人拾柴火焰高」。<br>
+  <b>没有这种网关的用户留空即可</b>，ChatUI 只用自己内置的工具，功能不受影响。
+</div>
+
+<div class="row">
+  <div>
+    <label for="ts_url">工具目录接口 <span class="en">toolsetUrl</span></label>
+    <input id="ts_url" placeholder="留空=不启用，如 http://10.168.3.123:31400/v1/toolset">
+    <div class="hint">填 /v1 或完整 /v1/toolset 都行，自动补全</div>
+  </div>
+  <div>
+    <label for="ts_sk">接口密钥 <span class="en">toolsetSk</span></label>
+    <input id="ts_sk" type="password" placeholder="留空=不带鉴权头">
+    <div class="hint">部分网关不需要</div>
+  </div>
+</div>
+
+<div class="row">
+  <div>
+    <label for="ts_cache">缓存秒数 <span class="en">toolsetCacheSec</span></label>
+    <input id="ts_cache" type="number" value="3600" min="0">
+    <div class="hint">目录变动不频繁，缓存避免每次会话都拉</div>
+  </div>
+  <div>
+    <label>目录状态</label>
+    <div id="ts_state" style="font-size:11px;padding:7px 0;
+         color:var(--fg-dim)">未检测</div>
+  </div>
+</div>
+
+<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+  <button type="button" class="env-btn" style="padding:5px 14px;font-size:11px"
+          onclick="tsTest()">测试拉取</button>
+  <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+          background:#21262d" onclick="tsClear()">清空缓存</button>
+</div>
+
+<div id="ts_msg" style="margin-top:10px;font-size:11px"></div>
+<div id="ts_list" style="margin-top:10px;font-size:11px;
+     font-family:ui-monospace,monospace;max-height:200px;
+     overflow-y:auto"></div>
 
 <h2>RAG 数据浏览与人工打分 <span class="tag">修正评分体系</span></h2>
 <div class="hint" style="border-left:2px solid var(--accent);padding-left:12px">

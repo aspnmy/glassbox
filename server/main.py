@@ -1031,6 +1031,10 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/toolset':
+            self.handle_toolset()
+        elif p == '/admin/tool/list':
+            self.handle_tool_list()
         elif p == '/admin/permissions':
             self.handle_permissions()
         elif p == '/admin/runtime':
@@ -1077,6 +1081,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
+            return
+        if p == '/admin/tool/exec':
+            self.handle_tool_exec(raw)
             return
         if p == '/admin/runtime/action':
             self.handle_runtime(raw, 'act')
@@ -1151,6 +1158,12 @@ class Handler(BaseHTTPRequestHandler):
         cost_sys1 = split_units(messages)[0]
 
         task = user_text_of(messages)
+
+        # ── 客户端是否自执行全部工具 ──
+        # X-GlassBox-Client-Exec: 1 表示客户端自带执行能力，
+        # 所有 tool_calls 都回给它，服务端只做治理不做执行。
+        _ce = str(self.headers.get('x-glassbox-client-exec') or '').strip()
+        client_exec = _ce in ('1', 'true', 'yes', 'on')
 
         # ── 权限模式（影响 fs_* / exec 工具的可用范围）──
         try:
@@ -1311,12 +1324,19 @@ class Handler(BaseHTTPRequestHandler):
         # ── 合并本组件核心工具 + 同步工具索引 ──
         core_added = 0
         core_units = 0
+        # ★ injected：本次真正由 GlassBox 注入的工具名。
+        #   只有这些工具的执行权归 GlassBox；客户端自带的同名工具
+        #   （Chat UI 的 fs_* / 外部客户端的 read/write）一律转交客户端。
+        #   这是「执行权归提供者」原则的唯一依据。
+        injected = set()
         if gov.get('coreToolsEnabled', True) and rag_available:
             before_merge = units_of(tools_out)
-            tools_out, core_added = CT.merge_into(tools_out)
+            tools_out, injected = CT.merge_into(tools_out, return_names=True)
+            core_added = len(injected)
             core_units = units_of(tools_out) - before_merge
             out_tools = tools_out
-            log(f'会话历史 {hist_count} 条 → 注入 {core_added} 个 rag 工具')
+            log(f'会话历史 {hist_count} 条 → 注入 {core_added} 个工具'
+                f'（{", ".join(sorted(injected)) if injected else "无"}）')
         else:
             out_tools = tools_out
             if gov.get('coreToolsEnabled', True):
@@ -1437,7 +1457,8 @@ class Handler(BaseHTTPRequestHandler):
                 'bytesBefore': orig_bytes, 'bytesAfter': new_bytes}})
             return
 
-        self.forward(cfg, out, session_id=sid)
+        self.forward(cfg, out, session_id=sid, injected=injected,
+                        client_exec=client_exec)
 
     # ── 依赖状态与安装 ──
     def handle_deps(self, raw, do_install=False):
@@ -1466,6 +1487,200 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 工具目录（可选环节）──
+    def handle_toolset(self):
+        """从配置的 llm-gw 拉工具目录。
+
+        原理：网关只提供「名字 + 摘要 + 参数名」，没有工具本体。
+        客户端拿到目录后，按 schema 自己构建实现并注册
+        （ChatUI 的 absorbTool）。
+
+        这是可选环节：toolsetUrl 为空 → 直接返回空，不报错。
+        单机用户没有这种网关，不填即可，ChatUI 只用内置工具。
+        """
+        try:
+            cfg = CFG.load()
+            gov = cfg.get('governance') or {}
+            url = str(gov.get('toolsetUrl') or '').strip()
+
+            if not url:
+                self.send_json(200, {
+                    'ok': True, 'enabled': False,
+                    'tools': [], 'count': 0,
+                    'note': '未配置 toolsetUrl，不启用工具目录（使用客户端内置工具）',
+                })
+                return
+
+            if not gov.get('toolsetEnabled', True):
+                self.send_json(200, {
+                    'ok': True, 'enabled': False,
+                    'tools': [], 'count': 0,
+                    'note': 'toolsetEnabled=false，已停用',
+                })
+                return
+
+            # 带缓存：目录变动不频繁，避免每个会话都拉
+            cache_sec = int(gov.get('toolsetCacheSec') or 3600)
+            now = time.time()
+            ck = '_toolset_cache'
+            cached = getattr(self.__class__, ck, None)
+            if cached and (now - cached.get('at', 0)) < cache_sec:
+                self.send_json(200, dict(cached['data'], cached=True))
+                return
+
+            # 组装请求
+            u = url.rstrip('/')
+            if not u.endswith('/v1/toolset'):
+                if u.endswith('/v1'):
+                    u += '/toolset'
+                else:
+                    u += '/v1/toolset'
+
+            headers = {'Accept': 'application/json'}
+            sk = str(gov.get('toolsetSk') or '').strip()
+            if sk:
+                headers['Authorization'] = 'Bearer ' + sk
+
+            req = urllib.request.Request(u, headers=headers,
+                                         method='GET')
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    raw = r.read()
+            except urllib.error.HTTPError as e:
+                detail = e.read()[:300]
+                self.send_json(200, {
+                    'ok': False, 'enabled': True,
+                    'tools': [], 'count': 0,
+                    'error': f'HTTP {e.code}: '
+                             f'{detail.decode("utf-8", "replace")}',
+                })
+                return
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                self.send_json(200, {
+                    'ok': False, 'enabled': True,
+                    'tools': [], 'count': 0,
+                    'error': f'{type(e).__name__}: {e}',
+                })
+                return
+
+            try:
+                data = json.loads(raw.decode('utf-8'))
+            except (ValueError, UnicodeDecodeError) as e:
+                self.send_json(200, {
+                    'ok': False, 'enabled': True,
+                    'tools': [], 'count': 0,
+                    'error': f'返回非 JSON: {e}',
+                })
+                return
+
+            # 归一化：兼容 {tools:[...]} / [...]
+            items = data.get('tools') if isinstance(data, dict) else data
+            if not isinstance(items, list):
+                items = []
+
+            norm = []
+            for t in items:
+                if not isinstance(t, dict):
+                    continue
+                fn = t.get('function') if isinstance(
+                    t.get('function'), dict) else t
+                nm = fn.get('name') or t.get('name')
+                if not nm:
+                    continue
+                norm.append({
+                    'name': nm,
+                    'description': (fn.get('description') or '')[:600],
+                    'parameters': fn.get('parameters') or {},
+                })
+
+            out = {
+                'ok': True, 'enabled': True,
+                'count': len(norm), 'tools': norm,
+                'source': u, 'at': int(now),
+            }
+            setattr(self.__class__, ck, {'at': now, 'data': out})
+            log(f'工具目录已拉取: {len(norm)} 个（{u}）')
+            self.send_json(200, out)
+        except Exception as e:
+            log(f'toolset 端点异常: {type(e).__name__}: {e}')
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 内嵌 Chat UI 的工具执行 ──
+    def handle_tool_list(self):
+        """返回可用工具 schema。
+
+        Chat UI 用它初始化（也可以前端写死，这里给一份服务端权威版）。
+        """
+        try:
+            from server import tools as CT
+            from core import permissions as PERM
+            items = []
+            for t in CT._all_tools():
+                fn = t.get('function') or {}
+                items.append({
+                    'name': fn.get('name'),
+                    'description': fn.get('description', ''),
+                    'parameters': fn.get('parameters') or {},
+                })
+            self.send_json(200, {
+                'ok': True,
+                'count': len(items),
+                'tools': items,
+                'permissionMode': PERM.current(),
+                'workspace': PERM.workspace(),
+            })
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    def handle_tool_exec(self, raw):
+        """执行一个工具调用。
+
+        输入 {name, args}，输出 {ok, result}。
+        权限检查在 fs_tools 内部完成（普通/专家模式自动生效）。
+        """
+        try:
+            from server import tools as CT
+            import json as _json
+
+            try:
+                prm = _json.loads((raw or b'{}').decode('utf-8'))
+            except (ValueError, UnicodeDecodeError) as e:
+                self.send_json(400, {'error': {
+                    'message': f'参数解析失败: {e}'}})
+                return
+
+            name = str(prm.get('name') or '').strip()
+            args = prm.get('args') or {}
+            if not name:
+                self.send_json(400, {'error': {
+                    'message': '缺少 name'}})
+                return
+
+            t0 = time.time()
+            # CT.execute(name, args, session_id) —— session_id 用于 rag_* 隔离
+            sid = str(prm.get('session_id') or 'chatui-default')
+            try:
+                res, _is_core = CT.execute(name, args, sid)
+            except TypeError:
+                res = CT.execute(name, args, sid)
+            ms = int((time.time() - t0) * 1000)
+
+            ok = bool(res.get('ok')) if isinstance(res, dict) else False
+            log(f'ChatUI 工具 {name}: ok={ok} {ms}ms')
+
+            self.send_json(200, {
+                'ok': ok,
+                'name': name,
+                'ms': ms,
+                'result': res,
+            })
+        except Exception as e:
+            log(f'ChatUI 工具执行异常 {type(e).__name__}: {e}')
+            self.send_json(500, {'ok': False, 'result': {
+                'error': f'{type(e).__name__}: {e}'}})
 
     # ── 权限模式 ──
     def handle_permissions(self):
@@ -2808,7 +3023,8 @@ class Handler(BaseHTTPRequestHandler):
         return note
 
     # ── 转发工作模型（含本组件工具调用循环）──
-    def forward(self, cfg, body, session_id='', dry=False):
+    def forward(self, cfg, body, session_id='', dry=False,
+                injected=None, client_exec=False):
         """转发工作模型，支持流式与非流式。
 
         stream=true  → SSE 逐块转发，正确发 finish_reason 与 [DONE]
@@ -3051,11 +3267,33 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 return
 
-            # ── 分离核心工具 vs 客户端工具 ──
+            # ── 执行权归属 ──
+            # 原则：会话起点决定终点，终点决定执行者。
+            #
+            #   client_exec=True  客户端声明「我自己执行全部工具」
+            #     → 任何 tool_calls 都原样返回，服务端一个都不碰。
+            #       用于 ChatUI 这类自带执行能力的内嵌客户端。
+            #
+            #   client_exec=False 默认
+            #     → 只看「本次是否由 GlassBox 注入」：
+            #       注入的（客户端没有的）由代理执行；
+            #       客户端自带的转交客户端。
+            #
+            # 为什么需要 client_exec：
+            #   网关注入的目录（rag_* 等）客户端本来没有实现，
+            #   但客户端可以「按 schema 自己吸收注册」（见 ChatUI 的
+            #   absorbTools），此时它要求全部 tool_calls 都回给自己，
+            #   由它统一分发到自己的执行表。服务端不该抢。
+            if client_exec:
+                log(f'客户端声明自执行，转交全部 {len(tool_calls)} 个工具调用')
+                self._stream_tool_calls(tool_calls, acc_text, wk, want_stream)
+                return
+
+            _inj = set(injected or ())
             core_calls = [tc for tc in tool_calls
-                          if CT.is_core_tool(tc['function']['name'])]
+                          if tc['function']['name'] in _inj]
             client_calls = [tc for tc in tool_calls
-                            if not CT.is_core_tool(tc['function']['name'])]
+                            if tc['function']['name'] not in _inj]
 
             if not core_calls:
                 # 全是客户端工具 → 转交流式 tool_calls

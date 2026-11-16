@@ -178,8 +178,23 @@ def tool_names():
 
 
 def is_core_tool(name):
-    """判断是否为本组件的工具。"""
-    return str(name or '').startswith(TOOL_PREFIX)
+    """判断是否为本组件自己执行的工具。
+
+    两类：
+      · rag_*            知识库检索与沉淀
+      · fs_*/exec        文件与命令执行（经 permissions 检查后真实执行）
+
+    客户端（含轻量 Chat UI）传来的同名工具会在 merge_into 里被去重，
+    所以能力重叠不会让提示词膨胀；而这几个名字由服务端自己执行，
+    不转交客户端 —— 否则轻量客户端拿不到执行能力。
+    """
+    n = str(name or '')
+    if n.startswith(TOOL_PREFIX):
+        return True
+    return n in ('fs_read', 'fs_write', 'fs_edit', 'fs_glob',
+                 'fs_grep', 'fs_list', 'exec',
+                 'self_stage', 'self_verify', 'self_apply',
+                 'self_rollback', 'self_status')
 
 
 def schema_hash(tool):
@@ -199,25 +214,34 @@ def _all_tools():
     try:
         from server import fs_tools
         out.extend(fs_tools.TOOLS)
+        out.extend(fs_tools.SELF_TOOLS)
     except ImportError:
         try:
             import fs_tools
             out.extend(fs_tools.TOOLS)
+            out.extend(fs_tools.SELF_TOOLS)
         except ImportError:
             pass
     return out
 
 
-def merge_into(tools, existing_names=None):
+def merge_into(tools, existing_names=None, return_names=False):
     """把本组件工具合并进工具清单，自动去重。
 
     去重规则：
       · 客户端已有同名工具 → 跳过（客户端优先，不覆盖）
       · 已有同名但不同 schema → 跳过（避免冲突）
 
+    ★ 返回值里的「注入名集合」是执行权归属的依据：
+      只有这里返回的名字，才允许服务端自己执行；
+      客户端传来的同名工具，一律转交客户端。
+      否则会出现「服务端抢走客户端的 fs_write」，
+      导致客户端收不到 tool_calls（Chat UI 无法自进化）。
+
     @param tools          客户端的工具清单
     @param existing_names 已知工具名集合（None 则从 tools 里提取）
-    @returns (合并后清单, 新增数量)
+    @param return_names   True 时返回 (清单, 注入名集合)
+    @returns (合并后清单, 新增数量) 或 (清单, 注入名集合)
     """
     if existing_names is None:
         names = set()
@@ -231,13 +255,17 @@ def merge_into(tools, existing_names=None):
 
     merged = list(tools or [])
     added = 0
+    injected = set()
     for ct in _all_tools():
         n = ct['function']['name']
         if n in names:
             continue
         merged.append(ct)
         names.add(n)
+        injected.add(n)
         added += 1
+    if return_names:
+        return merged, injected
     return merged, added
 
 

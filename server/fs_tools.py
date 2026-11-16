@@ -179,7 +179,123 @@ TOOLS = [
     },
 ]
 
-TOOL_NAMES = {t['function']['name'] for t in TOOLS}
+
+# ══════════ 自更新工具（AI 改自己代码的唯一通道）══════════
+SELF_TOOLS = [
+    {
+        'type': 'function',
+        'function': {
+            'name': 'self_stage',
+            'description': (
+                '把新代码写入副本（不改线上）。这是修改本项目源码的第一步。'
+                '源码文件禁止用 fs_write 直接改，必须走 stage→verify→apply。'),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'path': {'type': 'string',
+                             'description': '项目内相对路径，如 server/main.py'},
+                    'content': {'type': 'string',
+                                'description': '完整新内容'},
+                },
+                'required': ['path', 'content'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'self_verify',
+            'description': (
+                '校验已暂存的副本：Python 语法检查 + 子进程 import 测试。'
+                '不通过则线上代码零影响。'),
+            'parameters': {'type': 'object', 'properties': {}},
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'self_apply',
+            'description': (
+                '应用暂存的改动：备份 → 原子替换 → 重启服务 → 健康检查。'
+                '任一步失败自动回滚并重启，保证服务始终可用。'
+                '这是让改动真正生效的唯一方式。'),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'restart': {'type': 'boolean',
+                                'description': '是否重启服务（默认 true）'},
+                    'wait': {'type': 'integer',
+                             'description': '健康检查等待秒数，默认 45'},
+                },
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'self_rollback',
+            'description': '回滚到指定备份版本（默认最新），并重启服务。',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'version': {'type': 'string',
+                                'description': '备份版本号，如 20261116-114500'},
+                },
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'self_status',
+            'description': '查看自更新状态：待应用的副本、历史备份、服务健康。',
+            'parameters': {'type': 'object', 'properties': {}},
+        },
+    },
+]
+
+TOOL_NAMES = {t['function']['name'] for t in TOOLS + SELF_TOOLS}
+
+
+# ══════════ 源码保护闸门 ══════════
+# AI 直接改项目源码 → 语法错/逻辑 bug → 重启即死，面板都打不开。
+# 所以物理阻断：源码类文件禁止 fs_write / fs_edit，
+# 必须走 self_stage → self_verify → self_apply 安全通道。
+# 这不是靠提示词自觉，是代码层拦截。
+
+SRC_EXT = ('.py', '.js', '.css', '.html')
+SRC_DIRS = ('core/', 'llm/', 'rag/', 'server/', 'admin/')
+SRC_ROOT_FILES = ('app.py', 'setup.py', 'reorg.py', 'check_contrast.py')
+
+
+def is_source_file(path):
+    """是否项目源码（需走安全通道）。"""
+    p = str(path or '').replace('\\', '/')
+    # 去掉工作区前缀
+    for pre in ('/workspace/', 'I:/glassbox/', 'I:\\glassbox\\'):
+        if p.startswith(pre) or p.startswith(pre.replace('/', '\\')):
+            p = p[len(pre):]
+            break
+    p = p.lstrip('/')
+    if not p.endswith(SRC_EXT):
+        return False
+    if p in SRC_ROOT_FILES:
+        return True
+    return any(p.startswith(d) for d in SRC_DIRS)
+
+
+def _src_blocked(path):
+    return _err(
+        '禁止直接修改项目源码：' + str(path) + '。\n'
+        '直接改会导致服务无法启动（当前进程仍跑旧代码，'
+        '重启后起不来，面板都打不开）。\n'
+        '正确做法：\n'
+        '  1. self_stage(path, content)   写入副本\n'
+        '  2. self_verify()               语法+import 校验\n'
+        '  3. self_apply()                备份→替换→重启→健康检查\n'
+        '     （失败会自动回滚）\n'
+        '普通文件（日志、数据、笔记）仍可直接 fs_write。',
+        path=str(path), needSelfUpdate=True)
 
 
 # ══════════ 工具执行 ══════════
@@ -275,6 +391,10 @@ def t_fs_write(args):
     if not ok:
         return _err(reason, path=path, denied=True)
 
+    # 源码文件：强制走安全通道（物理阻断，不靠自觉）
+    if is_source_file(path):
+        return _src_blocked(path)
+
     # VM 模式：写进虚拟机
     if PERM.is_vm_mode():
         SM = _vm()
@@ -323,6 +443,10 @@ def t_fs_edit(args):
     ok, reason = PERM.check_write(path)
     if not ok:
         return _err(reason, path=path, denied=True)
+
+    # 源码文件：强制走安全通道
+    if is_source_file(path):
+        return _src_blocked(path)
 
     # VM 模式：用 python 在 guest 内做替换（保证唯一性与计数）
     if PERM.is_vm_mode():
@@ -687,6 +811,71 @@ def _shq(s):
     return "'" + str(s).replace("'", "'\\''") + "'"
 
 
+# ══════════ 自更新工具实现 ══════════
+
+def _su():
+    """惰性导入 selfupdate。"""
+    try:
+        from core import selfupdate as SU
+        return SU
+    except ImportError:
+        try:
+            import selfupdate as SU
+            return SU
+        except ImportError:
+            return None
+
+
+def t_self_stage(args):
+    SU = _su()
+    if not SU:
+        return _err('selfupdate 模块不可用')
+    rel = str(args.get('path') or '').strip()
+    content = args.get('content')
+    if not rel or content is None:
+        return _err('path 与 content 都必填')
+    r = SU.stage(rel, content)
+    if r.get('ok'):
+        r['next'] = '请调用 self_verify 校验'
+    return r
+
+
+def t_self_verify(args):
+    SU = _su()
+    if not SU:
+        return _err('selfupdate 模块不可用')
+    return SU.verify()
+
+
+def t_self_apply(args):
+    SU = _su()
+    if not SU:
+        return _err('selfupdate 模块不可用')
+    do_restart = args.get('restart')
+    if do_restart is None:
+        do_restart = True
+    wait = int(args.get('wait') or 45)
+    return SU.self_apply(restart_service=bool(do_restart), wait=wait)
+
+
+def t_self_rollback(args):
+    SU = _su()
+    if not SU:
+        return _err('selfupdate 模块不可用')
+    r = SU.rollback(args.get('version') or None)
+    if r.get('ok'):
+        rs = SU.restart(wait=45)
+        r['restart'] = rs
+    return r
+
+
+def t_self_status(args):
+    SU = _su()
+    if not SU:
+        return _err('selfupdate 模块不可用')
+    return SU.status()
+
+
 HANDLERS = {
     'fs_read': t_fs_read,
     'fs_write': t_fs_write,
@@ -695,6 +884,11 @@ HANDLERS = {
     'fs_grep': t_fs_grep,
     'fs_list': t_fs_list,
     'exec': t_exec,
+    'self_stage': t_self_stage,
+    'self_verify': t_self_verify,
+    'self_apply': t_self_apply,
+    'self_rollback': t_self_rollback,
+    'self_status': t_self_status,
 }
 
 

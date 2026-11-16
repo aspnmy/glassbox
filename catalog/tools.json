@@ -1,0 +1,355 @@
+{
+  "_meta": {
+    "name": "GlassBox 工具元数据目录",
+    "purpose": "给没有内网 llm-gw 的用户提供工具视野。只有元数据（名字/摘要/参数名），没有工具本体。客户端拿到后按 schema 自己实现并注册。",
+    "version": "2026-11-16",
+    "maintainer": "aspnmy <support@e2bank.cn>",
+    "repo": "https://github.com/aspnmy/glassbox",
+    "note": "有自己网关的用户请在面板「⑨ 工具目录」填自己的地址，会覆盖本文件。",
+    "license": "MIT"
+  },
+  "tools": [
+    {
+      "name": "fs_read",
+      "description": "读取文本文件，返回带行号的文本。支持 offset/limit 分页读取大文件。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "文件路径"},
+          "offset": {"type": "integer", "description": "起始行号，从 1 开始"},
+          "limit": {"type": "integer", "description": "最多读多少行"}
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "name": "fs_write",
+      "description": "创建或完全覆盖一个文本文件，父目录自动创建。修改已有文件建议用 fs_edit 而非覆盖。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "文件路径"},
+          "content": {"type": "string", "description": "完整内容"}
+        },
+        "required": ["path", "content"]
+      }
+    },
+    {
+      "name": "fs_edit",
+      "description": "把文件中一段文本替换成另一段。匹配必须唯一，否则报错——避免误改。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "文件路径"},
+          "old": {"type": "string", "description": "被替换的原文"},
+          "new": {"type": "string", "description": "替换后的内容"},
+          "all": {"type": "boolean", "description": "是否替换所有匹配"}
+        },
+        "required": ["path", "old", "new"]
+      }
+    },
+    {
+      "name": "fs_glob",
+      "description": "按通配符查找文件，支持 ** 递归。返回相对路径列表。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {"type": "string", "description": "通配模式，如 **/*.py"},
+          "base": {"type": "string", "description": "起始目录"}
+        },
+        "required": ["pattern"]
+      }
+    },
+    {
+      "name": "fs_grep",
+      "description": "按正则表达式搜索文件内容，返回 文件:行号:内容 格式的命中列表。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": {"type": "string", "description": "正则表达式"},
+          "path": {"type": "string", "description": "搜索目录"},
+          "include": {"type": "string", "description": "文件名过滤，如 *.py"},
+          "ignore_case": {"type": "boolean", "description": "忽略大小写"}
+        },
+        "required": ["pattern"]
+      }
+    },
+    {
+      "name": "fs_list",
+      "description": "列出目录内容：名称、类型、大小、修改时间。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "目录路径"}
+        }
+      }
+    },
+    {
+      "name": "exec",
+      "description": "执行一条 shell 命令，返回 stdout/stderr/退出码。普通模式限工作区内且禁装包，专家模式可任意目录执行。高危命令会被拦截。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "command": {"type": "string", "description": "要执行的命令"},
+          "cwd": {"type": "string", "description": "工作目录"},
+          "timeout": {"type": "integer", "description": "超时秒数"}
+        },
+        "required": ["command"]
+      }
+    },
+    {
+      "name": "rag_search",
+      "description": "在本地知识库中混合检索（关键词 BM25 + 向量余弦 + RRF 融合），返回最相关片段及来源。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {"type": "string", "description": "检索词，3-12 个术语"},
+          "top_k": {"type": "integer", "description": "返回条数"}
+        },
+        "required": ["query"]
+      }
+    },
+    {
+      "name": "rag_ask",
+      "description": "在知识库中检索并直接回答问题，每个事实附来源引用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "question": {"type": "string", "description": "问题"},
+          "depth": {"type": "string", "description": "quick 或 deep"}
+        },
+        "required": ["question"]
+      }
+    },
+    {
+      "name": "rag_store",
+      "description": "把一段内容存入知识库，供后续检索。用于沉淀重要结论与方法论。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "content": {"type": "string", "description": "要存入的内容"},
+          "kind": {"type": "string", "description": "类型：note/decision/reference"},
+          "tags": {"type": "string", "description": "逗号分隔的标签"}
+        },
+        "required": ["content"]
+      }
+    },
+    {
+      "name": "rag_stats",
+      "description": "查看知识库统计：文档数、分块数、向量数、按类型的分布。",
+      "parameters": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "self_stage",
+      "description": "把新代码写入副本（不改线上）。这是修改本项目源码的第一步，源码禁止用 fs_write 直接改。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "项目内相对路径"},
+          "content": {"type": "string", "description": "完整新内容"}
+        },
+        "required": ["path", "content"]
+      }
+    },
+    {
+      "name": "self_verify",
+      "description": "校验已暂存的副本：Python 语法检查 + 子进程 import 测试。不通过则线上代码零影响。",
+      "parameters": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "self_apply",
+      "description": "应用暂存改动：备份 → 原子替换 → 重启服务 → 健康检查。任一步失败自动回滚，保证服务始终可用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "restart": {"type": "boolean", "description": "是否重启服务"},
+          "wait": {"type": "integer", "description": "健康检查等待秒数"}
+        }
+      }
+    },
+    {
+      "name": "self_rollback",
+      "description": "回滚到指定备份版本（默认最新）并重启服务。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "version": {"type": "string", "description": "备份版本号"}
+        }
+      }
+    },
+    {
+      "name": "self_status",
+      "description": "查看自更新状态：待应用的副本、历史备份、服务健康。",
+      "parameters": {"type": "object", "properties": {}}
+    },
+    {
+      "name": "web_search",
+      "description": "联网搜索，返回摘要答案与来源 URL 列表。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "queries": {
+            "type": "array",
+            "description": "1-10 个搜索词，结果合并"
+          }
+        },
+        "required": ["queries"]
+      }
+    },
+    {
+      "name": "web_fetch",
+      "description": "抓取指定 URL 的页面内容并转为纯文本。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "url": {"type": "string", "description": "HTTP(S) 地址"}
+        },
+        "required": ["url"]
+      }
+    },
+    {
+      "name": "http_request",
+      "description": "发起一个 HTTP 请求（GET/POST/PUT/DELETE），返回状态码与响应体。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "url": {"type": "string", "description": "请求地址"},
+          "method": {"type": "string", "description": "HTTP 方法"},
+          "headers": {"type": "object", "description": "请求头"},
+          "body": {"type": "string", "description": "请求体"}
+        },
+        "required": ["url"]
+      }
+    },
+    {
+      "name": "sqlite_query",
+      "description": "对一个 SQLite 数据库执行只读查询，返回结果集。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "数据库文件路径"},
+          "sql": {"type": "string", "description": "SELECT 语句"}
+        },
+        "required": ["path", "sql"]
+      }
+    },
+    {
+      "name": "git_status",
+      "description": "查看 Git 仓库状态：当前分支、改动文件、增删行数。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "仓库目录"}
+        }
+      }
+    },
+    {
+      "name": "git_diff",
+      "description": "查看 Git 改动详情，可指定文件或对比某个提交。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "仓库目录"},
+          "file": {"type": "string", "description": "限定文件"},
+          "rev": {"type": "string", "description": "对比的提交或范围"}
+        }
+      }
+    },
+    {
+      "name": "git_commit",
+      "description": "提交当前改动，需提供提交信息与要提交的文件。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "仓库目录"},
+          "message": {"type": "string", "description": "提交信息"},
+          "files": {"type": "array", "description": "要提交的文件列表"}
+        },
+        "required": ["message"]
+      }
+    },
+    {
+      "name": "process_list",
+      "description": "列出运行中的进程，可按名称或端口过滤。用于排查端口占用。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "filter": {"type": "string", "description": "名称或端口过滤"}
+        }
+      }
+    },
+    {
+      "name": "port_check",
+      "description": "检查某个主机端口是否可连通，返回延迟毫秒数。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "host": {"type": "string", "description": "主机名或 IP"},
+          "port": {"type": "integer", "description": "端口号"}
+        },
+        "required": ["host", "port"]
+      }
+    },
+    {
+      "name": "json_query",
+      "description": "对 JSON 文本按 RFC 6901 JSON Pointer 路径取值，如 /data/items/0/name。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "json": {"type": "string", "description": "JSON 文本"},
+          "pointer": {"type": "string", "description": "JSON Pointer 路径"}
+        },
+        "required": ["json", "pointer"]
+      }
+    },
+    {
+      "name": "text_diff",
+      "description": "对比两段文本，返回逐行差异（类似 unified diff）。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "left": {"type": "string", "description": "原文本"},
+          "right": {"type": "string", "description": "新文本"},
+          "context": {"type": "integer", "description": "上下文行数"}
+        },
+        "required": ["left", "right"]
+      }
+    },
+    {
+      "name": "hash_file",
+      "description": "计算文件或文本的哈希值（默认 SHA-256），用于校验一致性。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "文件路径"},
+          "text": {"type": "string", "description": "或直接给文本"},
+          "algo": {"type": "string", "description": "sha256/md5/sha1"}
+        }
+      }
+    },
+    {
+      "name": "archive_list",
+      "description": "列出压缩包（zip/tar/tar.gz）内的文件与大小，不解压。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "压缩包路径"}
+        },
+        "required": ["path"]
+      }
+    },
+    {
+      "name": "archive_extract",
+      "description": "解压压缩包到指定目录，可限定只解压某些文件。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string", "description": "压缩包路径"},
+          "dest": {"type": "string", "description": "目标目录"},
+          "only": {"type": "array", "description": "只解压匹配的文件"}
+        },
+        "required": ["path", "dest"]
+      }
+    }
+  ]
+}
