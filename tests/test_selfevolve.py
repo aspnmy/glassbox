@@ -326,9 +326,17 @@ TOOLS = [
 def t7_chat_loop():
     hr('T7  端到端对话：让模型自主完成任务')
 
-    user = ('请在 notes/ai-report.md 写一份简短报告，'
-            '内容包含三行：①当前项目名 ②你用了哪个工具 ③一句话总结。'
-            '先读 README.md 了解项目，然后写报告。必须调用工具完成。')
+    # T5/T6 都会重启服务，这里必须等它稳下来
+    ok_h, secs = wait_health(60)
+    if not ok_h:
+        return record('T7 端到端对话', False,
+                      f'服务 {secs:.0f}s 未就绪')
+    time.sleep(2)
+
+    user = ('请在 notes/ai-report.md 写一份简短报告，内容三行：'
+            '①当前项目名 ②你用了哪个工具 ③一句话总结。'
+            '步骤：先 fs_read 读 README.md，再 fs_write 写报告，然后直接'
+            '用文字回复完成即可，不要反复读取校验。')
 
     msgs = [
         {'role': 'system',
@@ -338,7 +346,8 @@ def t7_chat_loop():
     ]
 
     total_calls = 0
-    for rnd in range(1, 5):
+    # 模型常「写完再读一遍校验」，留足轮次（协议要求可观察完整流程）
+    for rnd in range(1, 9):
         body = {'messages': msgs, 'tools': TOOLS, 'stream': True,
                 'max_tokens': 1200,
                 'stream_options': {'include_usage': True}}
