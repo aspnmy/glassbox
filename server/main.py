@@ -1518,6 +1518,28 @@ class Handler(BaseHTTPRequestHandler):
                         'message': f'smolvm 模块加载失败: {e}'}})
                     return
 
+                if act == 'bootstrap':
+                    # 全自动：rootfs → create → start → jupyter
+                    steps = []
+                    r = ES.bootstrap(progress=lambda rec: steps.append(rec),
+                                     user=prm.get('user') or None,
+                                     password=prm.get('password') or None,
+                                     timeout=int(prm.get('timeout') or 900))
+                    log(f"VM bootstrap: ok={r.get('ok')} "
+                        f"steps={[(s2['step'], s2['ok']) for s2 in steps]}")
+                    self.send_json(200, {
+                        'ok': r.get('ok', False),
+                        'action': act,
+                        'steps': steps,
+                        'url': r.get('url', ''),
+                        'token': r.get('token', ''),
+                        'error': r.get('error', ''),
+                        'message': ('VM 已就绪' if r.get('ok')
+                                    else '准备失败'),
+                        'vm': r.get('vm') or ES.describe_all(),
+                    })
+                    return
+
                 if act == 'prepare':
                     # 下载 rootfs（首次）
                     r = ES.prepare(
@@ -1563,6 +1585,18 @@ class Handler(BaseHTTPRequestHandler):
                         'ok': r.get('ok', False), 'action': act,
                         'result': r, 'message': '已删除',
                         'vm': ES.describe_all(),
+                    })
+                    return
+
+                if act == 'jupyter':
+                    sub = str(prm.get('sub') or 'start').lower()
+                    if sub == 'stop':
+                        r = ES.stop_jupyter()
+                    else:
+                        r = ES.ensure_jupyter()
+                    self.send_json(200, {
+                        'ok': r.get('ok', False), 'action': act,
+                        'result': r, 'vm': ES.describe_all(),
                     })
                     return
 

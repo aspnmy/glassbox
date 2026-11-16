@@ -677,24 +677,32 @@
        font-family:ui-monospace,monospace;color:var(--fg-mute)">
   </div>
   <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px"
-            onclick="vmAction('start')">启动 VM</button>
+    <button type="button" class="env-btn" id="vmSetupBtn"
+            style="padding:6px 16px;font-size:11px"
+            onclick="vmBootstrap()">一键安装并启动</button>
     <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
-            background:#21262d" onclick="vmAction('stop')">关闭 VM</button>
+            background:#21262d" onclick="vmAction('start')">启动</button>
     <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
-            background:#21262d" onclick="vmAction('status')">刷新状态</button>
+            background:#21262d" onclick="vmAction('stop')">关闭</button>
     <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
-            background:#21262d" onclick="openJupyter()">打开 JupyterLab</button>
+            background:#21262d" onclick="vmAction('status')">刷新</button>
+    <button type="button" class="env-btn" style="padding:5px 12px;font-size:11px;
+            background:#21262d" onclick="vmJupyter()">打开 JupyterLab</button>
   </div>
+
+  <div id="vmSteps" style="margin-top:10px;font-size:11px;
+       font-family:ui-monospace,monospace;display:none"></div>
   <div id="rt_vmMsg" style="margin-top:10px;font-size:11px"></div>
 
-  <div class="hint" style="margin-top:14px;border-left:2px solid var(--border);
+  <div class="hint" style="margin-top:14px;border-left:2px solid var(--accent);
        padding-left:12px">
-    <b style="color:var(--fg-mute)">首次使用需安装虚拟机</b><br>
-    在项目目录执行：<code>python vm/vm.py install</code><br>
-    用 VNC 连 <code>127.0.0.1:5901</code> 完成 Debian 安装（约 10 分钟），<br>
-    然后运行 <code>vm/provision.sh</code> 自动装 Docker + JupyterLab。<br>
-    详细步骤见 <code>vm/README.md</code>。
+    <b style="color:var(--accent)">全自动，无需人工操作</b><br>
+    点「一键安装并启动」后自动完成：<br>
+    ① 从内网 registry 下载 Debian 13 rootfs（首次约 1 分钟）<br>
+    ② 创建并启动虚拟机（约 10 秒）<br>
+    ③ 安装并启动 JupyterLab（首次约 1 分钟）<br>
+    ④ 开放端口转发，返回访问地址<br>
+    之后每次点「启动」，只走 ② ③ 的快速路径（约 15 秒）。
   </div>
 </div>
 

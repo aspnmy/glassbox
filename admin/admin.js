@@ -123,6 +123,103 @@ async function onPermissionModeChange(){
   }catch(e){}
 }
 
+
+// ══════════ VM 一键安装 ══════════
+function vmRenderSteps(steps){
+  var box = $('vmSteps');
+  if(!box) return;
+  if(!steps || !steps.length){ box.style.display='none'; return; }
+  var label = {
+    rootfs:  '\u2460 \u4e0b\u8f7d rootfs',
+    machine: '\u2461 \u521b\u5efa\u5e76\u542f\u52a8\u865a\u62df\u673a',
+    jupyter: '\u2462 \u5b89\u88c5\u5e76\u542f\u52a8 JupyterLab'
+  };
+  var html = '';
+  steps.forEach(function(s){
+    var icon = s.ok ? '\u2713' : '\u2717';
+    var col  = s.ok ? 'var(--ok)' : 'var(--err)';
+    var ms   = s.ms ? ' (' + (s.ms/1000).toFixed(1) + 's)' : '';
+    html += '<div style="margin:3px 0"><span style="color:' + col + '">'
+          + icon + '</span> ' + (label[s.step] || s.step) + ms
+          + (s.note ? ' <span style="color:var(--fg-dim)">'
+              + escHtml(s.note.slice(0, 80)) + '</span>' : '')
+          + '</div>';
+  });
+  box.innerHTML = html;
+  box.style.display = 'block';
+}
+
+async function vmBootstrap(){
+  var btn = $('vmSetupBtn');
+  var msg = $('rt_vmMsg');
+  var steps = $('vmSteps');
+  if(btn){ btn.disabled = true; btn.textContent = '\u5b89\u88c5\u4e2d\u2026'; }
+  if(msg) msg.innerHTML = '<span style="color:var(--warn)">'
+    + '\u6b63\u5728\u5b89\u88c5\uff0c\u9996\u6b21\u7ea6 2 \u5206\u949f\uff0c'
+    + '\u8bf7\u52ff\u5173\u95ed\u9875\u9762\u2026</span>';
+  if(steps) steps.style.display = 'none';
+
+  var t0 = Date.now();
+  try{
+    var r = await fetch('/admin/runtime/action', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({action:'bootstrap'})
+    });
+    var d = await r.json();
+    var el = ((Date.now()-t0)/1000).toFixed(0);
+
+    vmRenderSteps(d.steps || []);
+
+    if(d.ok){
+      if(msg) msg.innerHTML = '<span style="color:var(--ok)">'
+        + '\u2713 \u5b89\u88c5\u5b8c\u6210\uff08' + el + 's\uff09'
+        + (d.url ? '\u3000<a href="' + d.url
+            + '" target="_blank" style="color:var(--accent)">'
+            + '\u6253\u5f00 JupyterLab</a>' : '')
+        + '</span>';
+      setTimeout(loadRuntime, 600);
+    }else{
+      if(msg) msg.innerHTML = '<span style="color:var(--err)">'
+        + '\u2717 \u5931\u8d25\uff1a' + escHtml(d.error || d.message || '')
+        + '</span>';
+    }
+  }catch(e){
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">'
+      + '\u2717 ' + escHtml(e.message) + '</span>';
+  }finally{
+    if(btn){ btn.disabled = false; btn.textContent = '\u4e00\u952e\u5b89\u88c5\u5e76\u542f\u52a8'; }
+  }
+}
+
+async function vmJupyter(){
+  if(!RT_CACHE || !RT_CACHE.vm || !RT_CACHE.vm.jupyterReady){
+    // 未就绪 → 自动装上
+    var msg = $('rt_vmMsg');
+    if(msg) msg.innerHTML = '<span style="color:var(--warn)">'
+      + 'JupyterLab \u672a\u5c31\u7eea\uff0c\u6b63\u5728\u542f\u52a8\u2026</span>';
+    try{
+      var r = await fetch('/admin/runtime/action', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({action:'jupyter', sub:'start'})
+      });
+      var d = await r.json();
+      if(d.ok && d.vm && d.vm.jupyterUrl){
+        window.open(d.vm.jupyterUrl, '_blank');
+        if(msg) msg.innerHTML = '<span style="color:var(--ok)">\u2713 \u5df2\u6253\u5f00</span>';
+        setTimeout(loadRuntime, 600);
+      }else{
+        if(msg) msg.innerHTML = '<span style="color:var(--err)">'
+          + '\u2717 \u542f\u52a8\u5931\u8d25\uff0c\u8bf7\u5148\u70b9\u300c'
+          + '\u4e00\u952e\u5b89\u88c5\u5e76\u542f\u52a8\u300d</span>';
+      }
+    }catch(e){
+      if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 ' + escHtml(e.message) + '</span>';
+    }
+    return;
+  }
+  window.open(RT_CACHE.vm.jupyterUrl, '_blank');
+}
+
 // ══════════ 运行环境 ══════════
 var RT_CACHE = null;
 
@@ -243,10 +340,7 @@ function renderRuntime(d){
         + cap.vmDiskSizeGB + ' GB');
     }
     if(cap.ports){
-      lines.push('<span style="color:var(--fg-dim)">SSH     </span>127.0.0.1:'
-        + cap.ports.ssh + '  ' + (cap.sshReady ? '<span style="color:var(--ok)">\u2713</span>' : '\u2717'));
-      lines.push('<span style="color:var(--fg-dim)">Jupyter </span>127.0.0.1:'
-        + cap.ports.jupyter + '  ' + (cap.jupyterReady ? '<span style="color:var(--ok)">\u2713</span>' : '\u2717'));
+  
     }
     vi.innerHTML = lines.join('<br>');
   }

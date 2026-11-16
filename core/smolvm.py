@@ -67,6 +67,11 @@ DEFAULT_CPUS = 4
 DEFAULT_MEM = 3072
 DEFAULT_STORAGE = 20
 
+# JupyterLab（VM 内 8888，转发到宿主 28888）
+JUPYTER_PORT = 28888
+JUPYTER_GUEST_PORT = 8888
+JUPYTER_TOKEN = 'glassbox'
+
 # 需要与 exe 同目录的文件
 BUNDLE = (
     'smolvm.exe',
@@ -325,6 +330,8 @@ def create(name=None, image=None, cpus=4, mem=4096, storage=20,
         '--cpus', str(cpus),
         '--mem', str(mem),
         '--storage', str(storage),
+        # JupyterLab 端口转发（宿主 28888 → guest 8888）
+        '-p', f'{JUPYTER_PORT}:{JUPYTER_GUEST_PORT}',
     ]
     if net:
         args.append('--net')
@@ -364,6 +371,22 @@ def delete(name=None, force=True):
     rc, out, err, ms = _run(args, timeout=120)
     return {'ok': rc == 0, 'output': (out + err).strip()[-400:],
             'ms': int(ms)}
+
+
+def ensure_port(name=None, host_port=None, guest_port=None):
+    """确保端口转发存在（老机器也能补上）。"""
+    h = host_port or JUPYTER_PORT
+    g = guest_port or JUPYTER_GUEST_PORT
+    m = find(name)
+    if not m:
+        return {'ok': False, 'note': '机器不存在'}
+    # ports 是数量，无法直接看映射；用 update 幂等添加
+    rc, out, err, ms = _run(
+        ['machine', 'update', '--name', name or DEFAULT_NAME,
+         '-p', f'{h}:{g}'], timeout=60)
+    txt = (out + err).lower()
+    ok = rc == 0 or 'already' in txt or 'exists' in txt
+    return {'ok': ok, 'note': (out + err).strip()[:160], 'ms': int(ms)}
 
 
 def ensure_running(name=None, timeout=900):
