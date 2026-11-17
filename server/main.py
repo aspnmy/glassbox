@@ -1065,6 +1065,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p.startswith('/admin/scoring/local/'):
+            self.handle_scoring_local(p.rsplit('/', 1)[-1])
         elif p == '/admin/models/probe':
             self.handle_models_probe()
         elif p == '/admin/selfevo':
@@ -1121,6 +1123,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
+            return
+        if p.startswith('/admin/scoring/local/'):
+            self.handle_scoring_local(p.rsplit('/', 1)[-1], raw)
             return
         if p == '/admin/models/probe':
             self.handle_models_probe(raw)
@@ -1533,6 +1538,54 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 本地模型（VM 内 ONNX 评分）──
+    def handle_scoring_local(self, action, raw=None):
+        """本地模型状态与启停。
+
+        GET  /admin/scoring/local/status   查状态
+        POST /admin/scoring/local/start    启动评分 worker
+        POST /admin/scoring/local/stop     停止
+
+        模型在 VM 内运行（零 API 成本）。首次启动约 40 秒（加载模型）。
+        """
+        try:
+            from rag import score_local as SL
+            cfg = CFG.load()
+            act = (action or 'status').lower()
+
+            if act == 'status':
+                self.send_json(200, SL.describe(cfg))
+                return
+
+            if act == 'start':
+                r = SL.ensure_worker(cfg)
+                self.send_json(200, r)
+                return
+
+            if act == 'stop':
+                SL.stop_worker()
+                self.send_json(200, {'ok': True, 'note': '已停止'})
+                return
+
+            if act == 'test':
+                items = [{'id': 1, 'text': 'smolvm staged 挂载导致 33 秒超时，'
+                                          '改用 rw 只需 10 秒'},
+                         {'id': 2, 'text': '嗯'}]
+                r = SL.score_by_topics(cfg, items)
+                out = {str(k): {'logit': v, 'score': SL.logit_to_score(v),
+                                'why': w}
+                       for k, (v, w) in r.items()}
+                self.send_json(200, {'ok': True, 'result': out})
+                return
+
+            self.send_json(400, {'error': {'message': f'未知动作 {act}'}})
+        except Exception as e:
+            import traceback
+            log(f'scoring/local 异常: {type(e).__name__}: {e}')
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}',
+                'trace': traceback.format_exc()[-500:]}})
 
     # ── 探测可用模型 ──
     def handle_models_probe(self, raw=None):

@@ -139,6 +139,55 @@ async function tsClear(){
 
 
 
+
+// ══════════ 本地模型（VM 内 ONNX 评分）══════════
+// 为什么要有这个：用户明确要求「不用工作模型评分，成本太高；
+// 用本地小模型」。模型在 VM 内跑，零 API 成本、不联网。
+
+async function localModelProbe(){
+  var msg = $('s_lm_msg');
+  var st = $('s_lm_state');
+  if(msg) msg.innerHTML = '<span style="color:var(--warn)">\u68c0\u6d4b\u4e2d\u2026</span>';
+  try{
+    var d = await (await fetch('/admin/scoring/local/status')).json();
+    var ok = d.vmRunning && d.modelExists;
+    var txt = '';
+    if(!d.vmRunning) txt = '\u2717 VM \u672a\u8fd0\u884c';
+    else if(!d.modelExists) txt = '\u2717 \u6a21\u578b\u6587\u4ef6\u4e0d\u5b58\u5728';
+    else if(d.workerAlive) txt = '\u2713 \u5c31\u7eea\uff08PID ' + d.pid + '\uff09';
+    else txt = '\u26a0 \u6a21\u578b\u5df2\u5728\uff0c\u670d\u52a1\u672a\u542f\u52a8';
+    if(st){
+      st.innerHTML = txt;
+      st.style.color = ok ? 'var(--ok)' : 'var(--err)';
+    }
+    if(msg){
+      msg.innerHTML = '<span style="color:var(--fg-mute)">\u6a21\u578b: '
+        + escHtml(d.model || '-') + '</span>';
+    }
+  }catch(e){
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 ' + escHtml(e.message) + '</span>';
+  }
+}
+
+async function localModelStart(){
+  var msg = $('s_lm_msg');
+  if(msg) msg.innerHTML = '<span style="color:var(--warn)">\u52a0\u8f7d\u6a21\u578b\u4e2d\uff08\u7ea6 40 \u79d2\uff09\u2026</span>';
+  try{
+    var d = await (await fetch('/admin/scoring/local/start', {method:'POST'})).json();
+    if(d.ok){
+      if(msg) msg.innerHTML = '<span style="color:var(--ok)">\u2713 '
+        + escHtml(d.note || '\u5df2\u5c31\u7eea') + '</span>';
+    }else{
+      if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 '
+        + escHtml(d.note || d.error || '\u542f\u52a8\u5931\u8d25') + '</span>';
+    }
+  }catch(e){
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 ' + escHtml(e.message) + '</span>';
+  }
+  localModelProbe();
+}
+
+
 // ══════════ 探测可用模型 ══════════
 // 模型名绝不硬编码：从当前配置的网关 /v1/models 拉真实清单，
 // 用户从下拉里选。这样换网关、模型下线都不会导致静默失败。
@@ -2032,6 +2081,10 @@ function toggleScoringBackend(){
   var needOpenAI = (be === 'openai') || (rbe === 'openai');
   if(oBox) oBox.style.display = needOpenAI ? 'block' : 'none';
   if(lBox) lBox.style.display = (be === 'laya') ? 'block' : 'none';
+  // 本地模型区块：记录评分选 local 时显示
+  var lmBox = $('scoringLocalBox');
+  if(lmBox) lmBox.style.display = (rbe === 'local') ? 'block' : 'none';
+  if(rbe === 'local') setTimeout(localModelProbe, 200);
 
   // 两个后端的阈值各自独立，切换时不做覆盖：
   //   面板填的 laya=30 会一直保持，切回 openai 仍用它自己的 80

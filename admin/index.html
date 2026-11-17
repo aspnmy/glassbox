@@ -196,8 +196,9 @@
     <label for="s_rbackend">记录评分后端 <span class="en">recordsBackend</span></label>
     <select id="s_rbackend" onchange="toggleScoringBackend()">
       <option value="">跟随工具评分后端</option>
-      <option value="openai">OpenAI 兼容（推荐）</option>
-      <option value="laya">laya（不推荐）</option>
+      <option value="local">本地模型（VM 内 ONNX，零 API 成本）</option>
+      <option value="openai">OpenAI 兼容</option>
+      <option value="laya">laya（不推荐，对中文无语义区分度）</option>
     </select>
     <div class="hint">用于「给 RAG 记录打价值分」</div>
   </div>
@@ -207,6 +208,42 @@
       background:var(--panel);border:1px solid var(--border-soft);border-radius:4px;
       padding:8px;line-height:1.6"></div>
   </div>
+</div>
+
+<div id="scoringLocalBox" style="display:none;margin-top:10px;
+     padding:10px 12px;background:var(--panel);border:1px solid var(--border-soft);
+     border-radius:4px">
+  <div style="font-size:12px;font-weight:600;margin-bottom:8px">
+    本地模型（VM 内运行，不联网）
+  </div>
+  <div class="row">
+    <div>
+      <label for="s_lm_model">模型文件 <span class="en">local.model</span></label>
+      <input id="s_lm_model" placeholder="qwen3-rk-1pass.onnx">
+      <div class="hint">相对 .glassbox/models/ 的路径</div>
+    </div>
+    <div>
+      <label>模型状态</label>
+      <div id="s_lm_state" style="font-size:11px;padding:7px 0;
+           color:var(--fg-dim)">未检测</div>
+    </div>
+  </div>
+  <label for="s_lm_topics">评分主题 <span class="en">local.topics</span>
+    <span class="tag">每行一个，越短越具体越好</span></label>
+  <textarea id="s_lm_topics" rows="4" style="width:100%;font-family:monospace;
+    font-size:11px" placeholder="性能优化与超时问题的原因和解决方法
+架构设计决策与方案权衡的理由
+踩过的坑与错误根因分析"></textarea>
+  <div class="hint">
+    模型按「记录与哪个主题最匹配」打分。<b>主题数量直接影响延迟</b>（线性），建议 3 个以内。
+  </div>
+  <div style="margin-top:8px">
+    <button type="button" class="env-btn" style="padding:5px 14px;font-size:11px"
+            onclick="localModelProbe()">检测模型</button>
+    <button type="button" class="env-btn" style="padding:5px 14px;font-size:11px"
+            onclick="localModelStart()">启动评分服务</button>
+  </div>
+  <div id="s_lm_msg" style="margin-top:8px;font-size:11px"></div>
 </div>
 
 <div class="hint" style="background:var(--warn)14;border-left:2px solid var(--warn);

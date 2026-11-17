@@ -254,8 +254,27 @@ def score_records(conn, model_cfg, session_id=None, limit=0, batch=5,
             # 明确拒绝，不给错分（错分会在后续清理时误删好记录）
             raise ValueError(
                 'RAG 记录评分不能用 laya（实测对中文无语义区分度）。'
-                '请把「评分模型 → 记录评分后端」改为 openai，'
-                '或使用分离配置：工具评分 laya、记录评分大模型。')
+                '请把「评分模型 → 记录评分后端」改为 local 或 openai。')
+
+        if _rbe == 'local':
+            # 本地 ONNX 模型（VM 内，零 API 成本）
+            # ⚠ 注意语义：Qwen3-Reranker 是检索相关度模型，
+            #   这里用「主题筛选」方式打分 —— 与主题匹配的得高分。
+            #   它不是质量评估模型，详见 rag/score_local.py 顶部说明。
+            from rag import score_local as SL
+            if _full is None:
+                raise ValueError('local 后端需要完整配置')
+            scored = SL.score_by_topics(_full, chunk)
+            out = {}
+            for it in chunk:
+                v = scored.get(it['id'])
+                if v is None:
+                    continue
+                raw, why = v
+                # logit 差 → 0-100（区间由实测确定）
+                out[it['id']] = (SL.logit_to_score(raw), why)
+            return out
+
         return score_batch(model_cfg, chunk, timeout=timeout,
                            retries=retries)
 

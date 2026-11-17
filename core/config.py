@@ -74,6 +74,28 @@ DEFAULTS = {
         #     laya 实测无区分度，必须用大模型
         # 留空 = 跟随上面的 backend（向后兼容）
         'recordsBackend': '',
+        # ── 本地模型评分（VM 内 ONNX，零 API 成本）──
+        # recordsBackend 设为 'local' 时生效。
+        # 实测 Qwen3-Reranker-0.6B 区分度 8.0 分，
+        # 远优于 bge-reranker-base（0.3 分）。
+        'local': {
+            'model': 'qwen3-rk-1pass.onnx',
+            'tokenizer': 'qwen3-reranker-0.6b-raw/tokenizer.json',
+            'task': 'Given a query, retrieve relevant passages that '
+                    'answer the query',
+            'query': '',
+            # 主题列表：Reranker 按「与哪个主题最匹配」打分。
+            # 主题要短、具体；数量直接影响延迟（线性）。
+            'topics': [
+                '性能优化与超时问题的原因和解决方法',
+                '架构设计决策与方案权衡的理由',
+                '踩过的坑与错误根因分析',
+            ],
+            'maxLen': 1024,
+            # 打分超时（秒）。单条约 2.4s（fp32 未量化），
+            # 一批 30 条约 72s，留足余量。
+            'timeoutSec': 1800,
+        },
         # url/sk/model 默认全部留空 —— 模型名绝不能硬编码。
         # 不同用户的内网网关有不同模型，写死会导致：
         #   ① 用户环境没有该模型 → 每次评分都 500/超时
@@ -333,6 +355,9 @@ def validate(cfg):
         problems.append(
             'RAG 记录评分不能用 laya（实测对中文无语义区分度），'
             '请把「记录评分后端」改为 openai 或跟随工具评分后端')
+    elif _rbe == 'local':
+        # 本地 ONNX 模型：不依赖 scoring.url/model
+        pass
     elif _rbe == 'openai':
         # 记录评分用 openai 端点时需要 url + model
         if not str(sc.get('url') or '').startswith('http'):
