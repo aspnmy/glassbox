@@ -1517,12 +1517,8 @@ class Handler(BaseHTTPRequestHandler):
             dirty = bool(_git('status', '--porcelain'))
             live_sha = _git('rev-parse', 'selfevo-live^{commit}')
 
-            # 进程启动时长
-            try:
-                import psutil  # noqa: F401
-                uptime = None
-            except ImportError:
-                uptime = int(time.time() - _STARTED_AT)
+            # 进程启动时长（直接算，不依赖 psutil）
+            uptime = int(time.time() - _STARTED_AT)
 
             self.send_json(200, {
                 'ok': True,
