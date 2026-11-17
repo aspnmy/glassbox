@@ -2415,6 +2415,7 @@ async function load(){
   // 评分后端
   const sc0 = c.scoring || {};
   if($('s_backend')) $('s_backend').value = sc0.backend || 'openai';
+  if($('s_rbackend')) $('s_rbackend').value = sc0.recordsBackend || '';
   // 阈值按后端分别填入
   var tbb = sc0.thresholdByBackend || {};
   var be0 = sc0.backend || 'openai';
@@ -2508,6 +2509,7 @@ async function save(){
       var tL = num(vL, 30);
       return {
         backend: be,
+        recordsBackend: ($('s_rbackend')||{}).value || '',
         threshold: (be === 'laya') ? tL : tO,
         thresholdByBackend: {openai: tO, laya: tL},
         url: ($('s_url')||{}).value || '',

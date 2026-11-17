@@ -176,7 +176,13 @@ def ensure(wt, force_copy_db=False, progress=None, source_root=None):
     #   从副本内部调用时 PROJECT_DIR 会解析成副本自身，
     #   导致 wt == _proj() 成立、直接提前返回「这是主工作副本」。
     #   调用方（在基线主副本里跑）应传 source_root=<主副本路径>。
-    src_root = os.path.abspath(source_root) if source_root else _proj()
+    # 源目录优先级：显式参数 > 环境变量 > GP.PROJECT_DIR
+    # （从 worktree 内调用时 PROJECT_DIR 会解析成 worktree 自身，
+    #   所以调用方应设 GLASSBOX_SOURCE_ROOT 或显式传参）
+    _src = (source_root
+            or os.environ.get('GLASSBOX_SOURCE_ROOT')
+            or _proj())
+    src_root = os.path.abspath(_src)
     src_gb = _glassbox(src_root)
     dst_gb = _glassbox(wt)
 

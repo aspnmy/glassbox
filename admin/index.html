@@ -186,19 +186,39 @@
 
 <div class="row">
   <div style="flex:1.2">
-    <label for="s_backend">打分后端 <span class="en">backend</span></label>
+    <label for="s_backend">工具评分后端 <span class="en">backend</span></label>
     <select id="s_backend" onchange="toggleScoringBackend()">
       <option value="openai">OpenAI 兼容 —— 分片并发，精度高</option>
       <option value="laya">laya 决策模型（fastapi）—— 一次全量，快</option>
     </select>
-    <div class="hint">选择后只需填对应后端的地址参数</div>
+    <div class="hint">用于「按任务挑工具」。laya 对英文工具名够用</div>
+  </div>
+  <div style="flex:1.2">
+    <label for="s_rbackend">记录评分后端 <span class="en">recordsBackend</span></label>
+    <select id="s_rbackend">
+      <option value="">跟随工具评分后端</option>
+      <option value="openai">OpenAI 兼容（推荐）</option>
+      <option value="laya">laya（不推荐）</option>
+    </select>
+    <div class="hint">用于「给 RAG 记录打价值分」</div>
   </div>
   <div style="flex:2">
-    <label>当前后端说明</label>
+    <label>后端说明</label>
     <div id="s_backendTip" style="font-size:11px;color:var(--fg-mute);
       background:var(--panel);border:1px solid var(--border-soft);border-radius:4px;
       padding:8px;line-height:1.6"></div>
   </div>
+</div>
+
+<div class="hint" style="background:var(--warn)14;border-left:2px solid var(--warn);
+     padding:8px 10px;border-radius:4px;margin-top:8px">
+  <b style="color:var(--warn)">为什么记录评分不能用 laya</b><br>
+  实测数据（laya multilingual 0.6B）：问「这条记录信息密度」三档，
+  含完整技术结论的记录判 高=1.5% 一般=16.3% <b>低=82.2%</b>；
+  单字「嗯」判 高=1.9% 一般=28.6% <b>低=69.4%</b> —— 两者几乎无差别。
+  它还把中文误判为 latin script 走英文路由。
+  <br>工具评分可用 laya（工具名多为英文标识符，只需粗粒度匹配，
+  实测 exec 得 90 / weather_query 得 10），记录评分必须用大模型。
 </div>
 
 <div id="scoringOpenAIBox">

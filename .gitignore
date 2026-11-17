@@ -70,3 +70,6 @@ notes/*.md
 reports/selfevo-*.json
 reports/prerestart-*.json
 reports/restart-*.log
+reports/review-ready.json
+reports/prerestart-*.log
+reports/restart-*.log

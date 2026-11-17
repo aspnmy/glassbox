@@ -2623,6 +2623,19 @@ class Handler(BaseHTTPRequestHandler):
         model_cfg['_fullCfg'] = cfg
         _be = str(model_cfg.get('backend') or 'openai').lower()
         model_cfg['backend'] = _be
+        # 记录评分独立后端（为空则跟随 backend）
+        _rbe = str(model_cfg.get('recordsBackend') or '').lower() or _be
+        model_cfg['recordsBackend'] = _rbe
+
+        # 记录评分若也走 laya，直接拒绝（避免给错分）
+        if _rbe == 'laya':
+            self.send_json(400, {'error': {
+                'message': ('RAG 记录评分不能用 laya：实测对中文无语义区分度'
+                            '（完整技术结论与单字「嗯」都判低价值）。'
+                            '请在「① 评分模型」把「记录评分后端」设为 openai'
+                            '，工具评分仍可用 laya。'),
+                'code': 'laya_unsuitable_for_records'}})
+            return
 
         # laya 后端不需要 scoring.url（它用 governance.laya.url）
         if _be == 'laya':

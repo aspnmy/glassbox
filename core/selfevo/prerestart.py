@@ -230,10 +230,20 @@ def prerestart(wt, port=None, alive_sec=60, retries=3,
     }
 
     # ── 前置：确认这是 worktree，不是主工作副本 ──
-    proj = os.path.abspath(GP.PROJECT_DIR)
-    if wt == proj:
-        report['error'] = ('拒绝在主工作副本上做预重启：'
-                           '副本验证必须在 worktree 里进行（协议 L693）')
+    # ⚠ 不能用 GP.PROJECT_DIR 判断：从 worktree 内部调用时，
+    #   它按 core/paths.py 的 __file__ 推导，会解析成 worktree 自身，
+    #   于是 wt == proj 成立、永远拒绝自己。
+    #   改用 git 的物理事实：
+    #     · 主工作副本：<root>/.git 是**目录**
+    #     · worktree   ：<root>/.git 是**文件**（内容 gitdir: ...）
+    def _is_worktree_dir(path):
+        gi = os.path.join(path, '.git')
+        return os.path.isfile(gi)
+
+    if not _is_worktree_dir(wt):
+        report['error'] = ('这不是 git worktree（.git 不是指针文件）：'
+                           f'{wt}。副本验证必须在 worktree 里进行'
+                           '（协议 L693：审查合并前不得部署到主工作副本）')
         _p('worktree', False, report['error'])
         return report
     if not os.path.isdir(wt):
@@ -247,8 +257,15 @@ def prerestart(wt, port=None, alive_sec=60, retries=3,
     # 缺 pkgs/ 会让依赖报「项目外」，缺 rag.db 会是空库。
     try:
         from core.selfevo import prepare as PREP
-        pr = PREP.ensure(wt, progress=lambda x: _p(
-            'prepare', x.get('ok', True), x.get('note', '')))
+        # source_root 显式传主副本：从 worktree 内调用时
+        # GP.PROJECT_DIR 会解析成 worktree 自身，导致源目录错误
+        # 主副本路径：环境变量 GLASSBOX_SOURCE_ROOT 优先
+        # （从 worktree 内调用时 PROJECT_DIR 会指向 worktree 自身）
+        _src = os.environ.get('GLASSBOX_SOURCE_ROOT') or None
+        pr = PREP.ensure(
+            wt, source_root=_src,
+            progress=lambda x: _p('prepare', x.get('ok', True),
+                                  x.get('note', '')))
         report['prepare'] = {
             'ok': pr.get('ok'),
             'shared': [x['name'] for x in pr.get('shared') or []],
