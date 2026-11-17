@@ -403,8 +403,17 @@ def overview():
     decided = [c for c in cands
                if (c.get('state') or {}).get('decision')]
 
+    # 孤儿实例检查：进程在跑但代码目录残缺 → 面板会 css/js 404
+    orphans = []
+    try:
+        orphans = PR.scan_orphans()
+    except Exception:
+        pass
+
     return {
         'ok': True,
+        'orphans': orphans,
+        'orphanCount': len(orphans),
         'total': len(cands),
         'readyCount': len(ready),
         'waitingCount': len(waiting),

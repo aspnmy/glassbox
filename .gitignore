@@ -44,6 +44,12 @@ _*.py
 # 杂项
 *.jpg
 *.png
+# ↑ 上面两条会连面板图标一起忽略掉，导致 worktree 副本里
+#   admin/static/*.png 缺失，面板打开但所有图标 404。
+#   面板静态资源必须入库，所以下面显式放行（git 的否定规则后写生效）。
+!admin/static/*.png
+!admin/static/*.jpg
+!admin/static/*.ico
 
 # 虚拟机（大文件，不入库）
 .glassbox/vm/disk.qcow2

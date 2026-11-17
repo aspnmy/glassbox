@@ -498,6 +498,215 @@ def _register_review_instance(wt, port, pid, report):
         pass
 
 
+def list_python_procs():
+    """枚举所有 python 进程的 (pid, cmdline)。
+
+    ⚠ 不要用 wmic —— Windows 11 已移除该命令，调用会直接失败，
+      导致「按路径匹配杀进程」静默失效（实测踩过：清理时报
+      「目录仍残留」，因为进程根本没被杀掉）。
+
+    优先 powershell Get-CimInstance，退回 tasklist。
+    """
+    import subprocess as _sp
+    procs = []
+    if os.name == 'nt':
+        # ① powershell（Win11 稳定可用）
+        try:
+            ps = ('Get-CimInstance Win32_Process '
+                  "-Filter \"Name='python.exe'\" | "
+                  'Select-Object ProcessId,CommandLine | '
+                  'ConvertTo-Json -Compress')
+            r = _sp.run(['powershell', '-NoProfile', '-Command', ps],
+                        capture_output=True, text=True, timeout=40,
+                        encoding='utf-8', errors='replace')
+            txt = (r.stdout or '').strip()
+            if txt:
+                import json as _j
+                data = _j.loads(txt)
+                if isinstance(data, dict):
+                    data = [data]
+                for d in data:
+                    if not isinstance(d, dict):
+                        continue
+                    pid = str(d.get('ProcessId') or '')
+                    cmd = str(d.get('CommandLine') or '')
+                    if pid.isdigit():
+                        procs.append({'pid': pid, 'cmd': cmd})
+                if procs:
+                    return procs
+        except Exception:
+            pass
+        # ② 退回 tasklist（只给 pid，没有命令行）
+        try:
+            r = _sp.run(['tasklist', '/FI', 'IMAGENAME eq python.exe',
+                         '/FO', 'CSV', '/NH'],
+                        capture_output=True, text=True, timeout=20,
+                        encoding='utf-8', errors='replace')
+            for line in (r.stdout or '').split('\n'):
+                parts = [x.strip('"') for x in line.split('","')]
+                if len(parts) >= 2 and parts[1].isdigit():
+                    procs.append({'pid': parts[1], 'cmd': ''})
+        except Exception:
+            pass
+    else:
+        try:
+            r = _sp.run(['ps', '-eo', 'pid=,args='],
+                        capture_output=True, text=True, timeout=20)
+            for line in (r.stdout or '').split('\n'):
+                line = line.strip()
+                if not line or 'python' not in line:
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[0].isdigit():
+                    procs.append({'pid': parts[0], 'cmd': parts[1]})
+        except Exception:
+            pass
+    return procs
+
+
+def _kill_pid(pid):
+    """杀进程（含子进程）。"""
+    import subprocess as _sp
+    try:
+        if os.name == 'nt':
+            _sp.run(['taskkill', '/F', '/T', '/PID', str(pid)],
+                    capture_output=True, timeout=15)
+        else:
+            os.kill(int(pid), 15)
+        return True
+    except Exception:
+        return False
+
+
+def purge_worktree(wt_path, ui_print=None):
+    """安全移除 worktree —— 严格按「先杀进程，再删目录」顺序。
+
+    血泪教训（两条）：
+      ① 先删目录、后杀进程 → Windows 文件锁让部分文件删不掉
+         （admin/ 删了、server/ 留下），进程还在跑，
+         面板能开但 css/js 全 404。
+      ② 用 wmic 找进程 → Win11 已移除 wmic，命令直接失败，
+         导致「按路径杀进程」静默失效，清理永远报「目录仍残留」。
+
+    正确顺序：
+      ① 按命令行匹配路径，杀该 worktree 下所有 python 进程
+      ② 按端口再杀一遍（兜底）
+      ③ 等文件锁释放
+      ④ git worktree remove --force
+      ⑤ 残留则 rmtree 重试
+      ⑥ worktree prune
+    """
+    import shutil
+    import subprocess as _sp
+
+    wt = os.path.abspath(wt_path or '')
+    if not wt or not os.path.isdir(wt):
+        return {'ok': True, 'note': '目录不存在'}
+
+    def _log(msg):
+        if ui_print:
+            try:
+                ui_print(msg)
+            except Exception:
+                pass
+
+    # ① 按路径匹配杀进程
+    killed = []
+    wt_norm = wt.replace('\\', '/').lower()
+    for p in list_python_procs():
+        cmd = (p.get('cmd') or '').replace('\\', '/').lower()
+        if not cmd:
+            continue
+        if 'main.py' not in cmd:
+            continue
+        if wt_norm not in cmd:
+            continue
+        if _kill_pid(p['pid']):
+            killed.append(p['pid'])
+
+    if killed:
+        _log(f'  已停止 {len(killed)} 个实例: {", ".join(killed)}')
+
+    # ② 按端口兜底（登记表里有端口记录时）
+    try:
+        for x in list_review_instances():
+            if os.path.abspath(x.get('worktree') or '') != wt:
+                continue
+            port = x.get('port')
+            if port and port != MAIN_PORT:
+                for pid in _find_pids_by_port(port):
+                    if _kill_pid(pid):
+                        killed.append(pid)
+    except Exception:
+        pass
+
+    # ③ 等文件锁释放
+    time.sleep(1.5 if killed else 0.3)
+
+    # ④ git worktree remove
+    proj = os.path.abspath(GP.PROJECT_DIR)
+    try:
+        _sp.run(['git', 'worktree', 'remove', wt, '--force'],
+                cwd=proj, capture_output=True, timeout=120)
+    except Exception:
+        pass
+
+    # ⑤ 兜底 rmtree（重试 3 次）
+    for _ in range(3):
+        if not os.path.isdir(wt):
+            break
+        try:
+            shutil.rmtree(wt, ignore_errors=False)
+        except OSError:
+            time.sleep(1.5)
+
+    # ⑥ prune
+    try:
+        _sp.run(['git', 'worktree', 'prune'], cwd=proj,
+                capture_output=True, timeout=30)
+    except Exception:
+        pass
+
+    gone = not os.path.isdir(wt)
+    return {'ok': gone, 'path': wt,
+            'killedPids': list(set(killed)),
+            'note': '已彻底移除' if gone else '目录仍残留'}
+
+
+def scan_orphans():
+    """扫描孤儿实例：进程在跑，但代码目录已残缺/不存在。
+
+    这类实例会导致「面板能打开但 css/js 全 404」。
+    """
+    import re as _re
+    out = []
+    for p in list_python_procs():
+        cmd = p.get('cmd') or ''
+        if 'main.py' not in cmd:
+            continue
+        m = _re.search(
+            r'([A-Za-z]:[\\/][^"\s]*)[\\/]server[\\/]main\.py', cmd)
+        if not m:
+            continue
+        root = m.group(1).replace('/', os.sep)
+        port = ''
+        pm = _re.search(r'--port\s+(\d+)', cmd)
+        if pm:
+            port = pm.group(1)
+
+        issues = []
+        if not os.path.isdir(root):
+            issues.append('代码目录不存在')
+        else:
+            for need in ('admin', 'server', 'core'):
+                if not os.path.isdir(os.path.join(root, need)):
+                    issues.append(f'缺 {need}/')
+        if issues:
+            out.append({'pid': p['pid'], 'root': root, 'port': port,
+                        'issues': issues, 'cmd': cmd[:120]})
+    return out
+
+
 def list_review_instances():
     """列出所有登记中的审查实例（并检查是否真的活着）。"""
     reg_file = os.path.join(GP.data_dir(), 'selfevo',

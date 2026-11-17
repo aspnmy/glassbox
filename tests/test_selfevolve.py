@@ -183,10 +183,21 @@ def t2_normal_file():
 # ══════════ T3 副本流程 ══════════
 
 def t3_stage_verify():
-    hr('T3  副本流程：self_stage → self_verify')
+    hr('T3  副本流程：self_stage → self_verify → 副本资源完整性')
+
+    # ── T3c 先做资源完整性检查（不需要暂存，独立于 3a/3b）──
+    # 为什么放在这里：worktree 是由 git checkout 出来的，
+    # 如果某些文件从未入库（比如被 .gitignore 误伤的面板图标），
+    # 副本会「缺文件但能启动」——index.html 有兜底，面板看着能开，
+    # 但 css/js/图标全 404。这个错误极隐蔽，必须自动拦。
+    res_ok, res_detail = _check_copy_resources(WT_DIR)
+    record('T3c 副本资源完整性', res_ok, res_detail)
+
     r = tool('self_stage', {'path': TEST_FILE, 'content': TEST_CONTENT})
     if not r.get('ok'):
-        return record('T3a self_stage', False, str(r)[:150])
+        record('T3a self_stage', False, str(r)[:150])
+        return False
+
     record('T3a self_stage', True, f'已写入副本 {TEST_FILE}')
 
     r2 = tool('self_verify', {})
@@ -197,7 +208,88 @@ def t3_stage_verify():
     else:
         detail = str(r2.get('result') or r2)[:200]
     record('T3b self_verify', ok, detail)
-    return ok
+
+    return ok and res_ok
+
+
+# 副本必须存在的文件（缺任何一个，面板就会带病运行）
+# 这份清单与 server/main.py::serve_static 的 ALLOWED 白名单对应。
+COPY_REQUIRED = [
+    'admin/index.html',
+    'admin/admin.css',
+    'admin/admin.js',
+    'admin/static/logo.png',
+    'admin/static/favicon.ico',
+    'server/main.py',
+    'server/fs_tools.py',
+    'server/tools.py',
+    'core/config.py',
+    'core/paths.py',
+    'core/permissions.py',
+    'restart.py',
+]
+
+
+def _check_copy_resources(wt):
+    """检查 worktree 副本的文件完整性。
+
+    三类检查：
+      ① 必需文件存在（REQUIRED 清单）
+      ② 被 .gitignore 误伤的文件（git ls-files 里没有，但本地存在）
+         —— 这正是「面板图标 404」的根因
+      ③ git 跟踪 vs 本地存在 的一致性
+
+    返回 (ok, 说明文字)
+    """
+    import subprocess as _sp
+
+    wt = os.path.abspath(wt or '')
+    if not os.path.isdir(wt):
+        return False, f'副本不存在: {wt}'
+
+    # ① 必需文件
+    missing = [f for f in COPY_REQUIRED
+               if not os.path.exists(os.path.join(wt, f))]
+    if missing:
+        return False, (f'副本缺 {len(missing)} 个必需文件：'
+                       + '、'.join(missing[:4]))
+
+    # ② git 记录了但副本没有（checkout 异常）
+    r = _sp.run(['git', 'ls-files', 'admin/', 'server/', 'core/'],
+                cwd=wt, capture_output=True, text=True,
+                encoding='utf-8', errors='replace')
+    tracked = [x.strip() for x in (r.stdout or '').split('\n') if x.strip()]
+    not_materialized = [
+        f for f in tracked
+        if not os.path.exists(os.path.join(wt, f))]
+    if not_materialized:
+        return False, (f'{len(not_materialized)} 个已跟踪文件未落盘：'
+                       + '、'.join(not_materialized[:4]))
+
+    # ③ 本地存在但 git 没跟踪（说明 .gitignore 误伤）
+    #    这里只查 admin/ 下的静态资源 —— 其他目录的未跟踪文件
+    #    可能是测试产物，不视为错误。
+    static_dir = os.path.join(wt, 'admin', 'static')
+    untracked_assets = []
+    if os.path.isdir(static_dir):
+        r2 = _sp.run(['git', 'ls-files', 'admin/static/'], cwd=wt,
+                     capture_output=True, text=True,
+                     encoding='utf-8', errors='replace')
+        tracked_static = {x.strip() for x in (r2.stdout or '').split('\n')
+                          if x.strip()}
+        for f in os.listdir(static_dir):
+            rel = f'admin/static/{f}'
+            if rel not in tracked_static:
+                untracked_assets.append(rel)
+    if untracked_assets:
+        return False, (f'{len(untracked_assets)} 个静态资源未被 git 跟踪'
+                       f'（副本会 404）：'
+                       + '、'.join(untracked_assets[:4]))
+
+    n_static = len(os.listdir(static_dir)) if os.path.isdir(static_dir) else 0
+    return True, (f'{len(COPY_REQUIRED)} 个必需文件齐全，'
+                  f'{len(tracked)} 个跟踪文件已落盘，'
+                  f'{n_static} 个静态资源均已入库')
 
 
 # ══════════ T4 坏代码拦截 ══════════
@@ -464,10 +556,10 @@ def cleanup(keep=False):
     print('\n清理测试产物…')
     # 清理测试用的 worktree
     if globals().get('_WT_CREATED') and WT_DIR and os.path.isdir(WT_DIR):
-        import subprocess as _sp
-        _sp.run(['git', 'worktree', 'remove', WT_DIR, '--force'],
-                cwd=_ROOT, capture_output=True)
-        print(f'  移除 worktree {WT_DIR}')
+        # 必须先杀进程再删目录，否则 Windows 文件锁会留下残缺目录
+        from core.selfevo import prerestart as _PR
+        r = _PR.purge_worktree(WT_DIR, ui_print=print)
+        print(f'  移除 worktree {WT_DIR}: {r.get("note")}')
     for p in ('notes/selfevolve-test.md', 'notes/ai-report.md', TEST_FILE):
         f = os.path.join(_ROOT, p)
         if os.path.exists(f):

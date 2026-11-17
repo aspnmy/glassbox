@@ -145,6 +145,7 @@ async function seLoad(){
       return;
     }
     seRenderOverview(d);
+    seRenderOrphans(d);
     seRenderList(d);
     // 侧边栏计数：待审数量
     var cnt = $('seCnt');
@@ -157,6 +158,49 @@ async function seLoad(){
     box.innerHTML = '<div style="color:var(--err);font-size:12px">\u2717 '
       + escHtml(e.message) + '</div>';
   }
+}
+
+function seRenderOrphans(d){
+  var box = $('seOverview');
+  if(!box) return;
+  var orphans = d.orphans || [];
+  if(!orphans.length) return;
+
+  var h = '<div style="margin-top:10px;padding:10px 12px;border-radius:6px;'
+    + 'background:var(--err)18;border-left:3px solid var(--err)">'
+    + '<div style="font-size:12px;font-weight:600;color:var(--err)">'
+    + '\u26a0 \u53d1\u73b0 ' + orphans.length
+    + ' \u4e2a\u6b8b\u7f3a\u7684\u526f\u672c\u5b9e\u4f8b</div>'
+    + '<div style="font-size:11px;color:var(--fg-mute);margin:6px 0">'
+    + '\u8fd9\u4e9b\u8fdb\u7a0b\u8fd8\u5728\u8fd0\u884c\uff0c'
+    + '\u4f46\u5b83\u4eec\u7684\u4ee3\u7801\u76ee\u5f55\u5df2\u6b8b\u7f3a\uff0c'
+    + '\u4f1a\u5bfc\u81f4\u9762\u677f\u6253\u5f00\u4f46\u6837\u5f0f\u811a\u672c\u5168 404\u3002</div>';
+
+  orphans.forEach(function(o){
+    h += '<div style="font-size:11px;margin:4px 0 4px 8px;color:var(--fg-dim)">'
+      + '\u7aef\u53e3 ' + (o.port || '?') + ' \u00b7 PID ' + o.pid
+      + ' \u00b7 ' + (o.issues || []).join('\u3001') + '</div>';
+  });
+
+  h += '<div style="margin-top:8px">'
+    + '<button type="button" class="env-btn" style="padding:4px 12px;'
+    + 'font-size:11px" onclick="sePurgeOrphans()">'
+    + '\u6e05\u7406\u5168\u90e8\u6b8b\u7f3a\u5b9e\u4f8b</button></div>';
+  h += '</div>';
+
+  box.insertAdjacentHTML('beforeend', h);
+}
+
+async function sePurgeOrphans(){
+  if(!confirm('\u786e\u5b9a\u8981\u6e05\u7406\u6240\u6709\u6b8b\u7f3a\u7684\u526f\u672c\u5b9e\u4f8b\u5417\uff1f'
+              + '\n\u8fd9\u4e9a\u4e0d\u4f1a\u5f71\u54cd\u4e3b\u670d\u52a1\u3002')) return;
+  var d = await seAction({action:'purge'});
+  if(d && d.ok){
+    alert('\u5df2\u6e05\u7406 ' + (d.count || 0) + ' \u4e2a');
+  }else{
+    alert('\u6e05\u7406\u5931\u8d25\uff1a' + ((d && d.error) || '\u672a\u77e5'));
+  }
+  seLoad();
 }
 
 function seRenderOverview(d){

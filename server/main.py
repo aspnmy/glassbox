@@ -1539,6 +1539,44 @@ class Handler(BaseHTTPRequestHandler):
                                          'action': act, 'result': r})
                     return
 
+                if act == 'purge':
+                    # 清理所有残缺实例（进程在跑但代码目录缺文件）
+                    from core.selfevo import prerestart as _PR
+                    orphans = _PR.scan_orphans()
+                    purged = []
+                    for o in orphans:
+                        root = o.get('root') or ''
+                        port = o.get('port') or ''
+                        if port == '8788':
+                            continue        # 绝不碰主实例
+                        # 杀进程
+                        try:
+                            subprocess = __import__('subprocess')
+                            subprocess.run(
+                                ['taskkill', '/F', '/T', '/PID',
+                                 o['pid']], capture_output=True,
+                                timeout=15)
+                        except Exception:
+                            pass
+                        purged.append(o)
+                    # 再清残留目录
+                    import glob as _glob
+                    for d0 in _glob.glob(
+                            os.path.join(os.path.dirname(
+                                os.path.dirname(_ROOT)),
+                                'glassbox-wt-*')):
+                        if os.path.isdir(d0) and \
+                                not os.path.exists(
+                                    os.path.join(d0, '.git')):
+                            _PR.purge_worktree(d0)
+                    log(f'清理残缺实例 {len(purged)} 个')
+                    self.send_json(200, {
+                        'ok': True, 'action': act,
+                        'count': len(purged),
+                        'purged': purged,
+                    })
+                    return
+
                 if act in ('approved', 'rejected', 'changes'):
                     r = RV.mark_decision(wt, act,
                                          prm.get('note') or '')
