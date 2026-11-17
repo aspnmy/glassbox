@@ -139,7 +139,10 @@ DEFAULTS = {
         # 已知值：image_compress_mcp（3 个图片处理工具）
         'toolsetName': '',
         'toolsetSk': '',
-        'toolsetCacheSec': 3600,
+        # MCP 握手实测 37 秒（网关侧延迟：initialize 13.6s +
+        # initialized 19s + tools/list 4.7s），默认缓存 12 小时，
+        # 避免每次开会话都等这么久。
+        'toolsetCacheSec': 43200,
         'toolsetEnabled': True,
         # 没有自己网关时用 GitHub 上的公共目录（本项目维护）
         # 留空 = 不启用任何目录，ChatUI 只用内置工具
