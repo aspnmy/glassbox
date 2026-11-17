@@ -287,9 +287,21 @@ def _check_copy_resources(wt):
                        + '、'.join(untracked_assets[:4]))
 
     n_static = len(os.listdir(static_dir)) if os.path.isdir(static_dir) else 0
+
+    # ④ 运行环境：模型/依赖/数据库必须都在副本内
+    try:
+        from core.selfevo import prepare as PREP
+        env = PREP.verify(wt)
+        if not env.get('ok'):
+            return False, '运行环境不完整: ' + '; '.join(
+                env.get('issues') or [])[:160]
+    except Exception as e:
+        return False, f'运行环境检查失败: {type(e).__name__}: {e}'
+
     return True, (f'{len(COPY_REQUIRED)} 个必需文件齐全，'
                   f'{len(tracked)} 个跟踪文件已落盘，'
-                  f'{n_static} 个静态资源均已入库')
+                  f'{n_static} 个静态资源均已入库，'
+                  f'运行环境全指向项目内')
 
 
 # ══════════ T4 坏代码拦截 ══════════
@@ -619,6 +631,15 @@ def main():
 
     if not os.path.isdir(WT_DIR):
         print(f'✗ worktree 不存在: {WT_DIR}')
+        return 1
+
+    # 准备运行环境（模型/依赖/数据库都要在副本内）
+    from core.selfevo import prepare as _PREP
+    _pr = _PREP.ensure(WT_DIR, progress=lambda x: print(
+        f"  [{x['step']:<7}] {'OK  ' if x['ok'] else 'FAIL'} "
+        f"{x['note'][:60]}"))
+    if not _pr.get('ok'):
+        print(f'✗ 副本环境准备失败')
         return 1
     print(f'  副本就绪: {WT_DIR}')
 

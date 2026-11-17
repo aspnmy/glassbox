@@ -241,6 +241,31 @@ def prerestart(wt, port=None, alive_sec=60, retries=3,
         _p('worktree', False, report['error'])
         return report
 
+    # ── 前置：确保副本有完整运行环境 ──
+    # worktree 只 checkout git 跟踪的文件，不含 .glassbox/
+    # 缺 models/ 会让模型回退到用户目录（迁移会丢），
+    # 缺 pkgs/ 会让依赖报「项目外」，缺 rag.db 会是空库。
+    try:
+        from core.selfevo import prepare as PREP
+        pr = PREP.ensure(wt, progress=lambda x: _p(
+            'prepare', x.get('ok', True), x.get('note', '')))
+        report['prepare'] = {
+            'ok': pr.get('ok'),
+            'shared': [x['name'] for x in pr.get('shared') or []],
+            'copied': pr.get('copied') or [],
+            'verify': pr.get('verify') or {},
+        }
+        if not pr.get('ok'):
+            report['error'] = ('副本运行环境不完整: '
+                               + '; '.join(
+                                   (pr.get('verify') or {}).get('issues')
+                                   or ['未知'])[:200])
+            _p('prepare', False, report['error'])
+            return report
+    except Exception as e:
+        _p('prepare', False, f'准备失败 {type(e).__name__}: {e}')
+        report['prepare'] = {'ok': False, 'error': str(e)}
+
     # ── 候选分支 sha（版本自证的比对基准）──
     cand_sha = _run_git(wt, 'rev-parse', 'HEAD')
     cand_branch = _run_git(wt, 'rev-parse', '--abbrev-ref', 'HEAD')
