@@ -121,6 +121,321 @@ async function tsClear(){
 }
 
 
+
+// ══════════ 自我进化审查 ══════════
+// 目标读者是「人」：不出现 gitSha / worktree / prerestart 等术语，
+// 全部翻译成「跑的是新代码吗」「副本能访问吗」「六类测试过没过」。
+
+var SE = {data: null, busy: false};
+
+async function seLoad(){
+  var box = $('seList');
+  var ov = $('seOverview');
+  if(!box) return;
+  box.innerHTML = '<div style="color:var(--fg-dim);font-size:12px">'
+    + '\u6b63\u5728\u52a0\u8f7d\u2026</div>';
+
+  try{
+    var r = await fetch('/admin/selfevo');
+    var d = await r.json();
+    SE.data = d;
+    if(!d.ok){
+      box.innerHTML = '<div style="color:var(--err);font-size:12px">\u2717 '
+        + escHtml((d.error||{}).message || '\u52a0\u8f7d\u5931\u8d25') + '</div>';
+      return;
+    }
+    seRenderOverview(d);
+    seRenderList(d);
+    // 侧边栏计数：待审数量
+    var cnt = $('seCnt');
+    if(cnt){
+      var n = d.readyCount || 0;
+      cnt.textContent = n;
+      cnt.style.display = n > 0 ? 'inline-block' : 'none';
+    }
+  }catch(e){
+    box.innerHTML = '<div style="color:var(--err);font-size:12px">\u2717 '
+      + escHtml(e.message) + '</div>';
+  }
+}
+
+function seRenderOverview(d){
+  var ov = $('seOverview');
+  if(!ov) return;
+  var ready = d.readyCount || 0;
+  var waiting = d.waitingCount || 0;
+
+  var color = ready > 0 ? 'var(--ok)' : (waiting > 0 ? 'var(--warn)' : 'var(--fg-dim)');
+  var head = ready > 0
+    ? ready + ' \u4e2a\u53d8\u66f4\u7b49\u4f60\u5ba1\u67e5'
+    : (waiting > 0 ? waiting + ' \u4e2a\u53d8\u66f4\u8fd8\u5728\u9a8c\u8bc1\u4e2d'
+                   : '\u76ee\u524d\u6ca1\u6709\u5f85\u5ba1\u53d8\u66f4');
+
+  var html = '<div style="padding:12px 14px;border-radius:6px;'
+    + 'background:var(--panel-2);border-left:3px solid ' + color + '">'
+    + '<div style="font-size:13px;font-weight:600;color:' + color + '">'
+    + escHtml(head) + '</div>'
+    + '<div style="font-size:11px;color:var(--fg-dim);margin-top:6px">'
+    + '\u4e3b\u670d\u52a1\u59cb\u7ec8\u5728\u8fd0\u884c\uff0c\u53ef\u968f\u65f6\u5bf9\u6bd4\uff1a'
+    + '<a href="' + d.mainUrl + '" target="_blank" style="color:var(--accent)">'
+    + '\u6253\u5f00\u4e3b\u670d\u52a1\u9762\u677f</a>'
+    + '</div></div>';
+
+  ov.innerHTML = html;
+}
+
+function seRenderList(d){
+  var box = $('seList');
+  if(!box) return;
+  var cands = d.candidates || [];
+  if(!cands.length){
+    box.innerHTML = '<div style="padding:24px;text-align:center;'
+      + 'color:var(--fg-dim);font-size:12px">'
+      + 'AI \u8fd8\u6ca1\u6709\u63d0\u4ea4\u4efb\u4f55\u53d8\u66f4\u3002'
+      + '<br>\u5f53\u5b83\u6539\u4e86\u4ee3\u7801\u5e76\u901a\u8fc7\u9a8c\u8bc1\uff0c'
+      + '\u4f1a\u51fa\u73b0\u5728\u8fd9\u91cc\u3002</div>';
+    return;
+  }
+
+  var html = '';
+  cands.forEach(function(c, i){
+    html += seRenderCard(c, i);
+  });
+  box.innerHTML = html;
+}
+
+function seRenderCard(c, i){
+  var rf = c.readyForReview || {};
+  var ready = rf.ready;
+  var decision = (c.state || {}).decision || '';
+
+  var stripColor = ready ? 'var(--ok)'
+    : (rf.blockers && rf.blockers.length ? 'var(--warn)' : 'var(--fg-dim)');
+
+  var h = '<div style="margin-bottom:14px;border:1px solid var(--border);'
+    + 'border-radius:6px;overflow:hidden">';
+
+  // ── 标题栏 ──
+  h += '<div style="padding:12px 14px;background:var(--panel-2);'
+    + 'border-left:3px solid ' + stripColor + '">'
+    + '<div style="display:flex;justify-content:space-between;'
+    + 'align-items:flex-start;gap:12px">'
+    + '<div style="flex:1">'
+    + '<div style="font-size:14px;font-weight:600">'
+    + escHtml(c.title || c.branch) + '</div>'
+    + '<div style="font-size:11px;color:var(--fg-dim);margin-top:4px">'
+    + escHtml(c.diffSummary || '') + '</div>'
+    + '</div>'
+    + '<div style="text-align:right;white-space:nowrap">';
+
+  if(decision === 'approved'){
+    h += '<span style="font-size:11px;color:var(--ok)">\u2713 \u4f60\u5df2\u6279\u51c6</span>';
+  }else if(decision === 'rejected'){
+    h += '<span style="font-size:11px;color:var(--err)">\u2717 \u4f60\u5df2\u9a73\u56de</span>';
+  }else if(decision === 'changes'){
+    h += '<span style="font-size:11px;color:var(--warn)">\u21ba \u5df2\u8981\u6c42\u4fee\u6539</span>';
+  }else if(ready){
+    h += '<span style="font-size:11px;color:var(--ok)">\u2713 \u53ef\u4ee5\u5ba1\u4e86</span>';
+  }else{
+    h += '<span style="font-size:11px;color:var(--warn)">\u23f3 \u9a8c\u8bc1\u4e2d</span>';
+  }
+  h += '</div></div></div>';
+
+  // ── 正文 ──
+  h += '<div style="padding:12px 14px">';
+
+  // 1. 六类测试
+  var t = (c.reports || {}).tests;
+  h += '<div style="margin-bottom:12px">'
+    + '<div style="font-size:12px;font-weight:600;margin-bottom:6px">'
+    + '\u5b83\u6539\u5b8c\u540e\u81ea\u5df1\u6d4b\u4e86\u4ec0\u4e48</div>';
+  if(!t){
+    h += '<div style="font-size:11px;color:var(--fg-dim)">'
+      + '\u8fd8\u6ca1\u6d4b</div>';
+  }else{
+    (t.results || []).forEach(function(r){
+      var mark = r.skipped ? '\u2014'
+        : (r.ok ? '<span style="color:var(--ok)">\u2713</span>'
+                : '<span style="color:var(--err)">\u2717</span>');
+      var note = r.skipped ? ' <span style="color:var(--fg-dim)">'
+        + '\uff08\u672c\u9879\u65e0\u9700\uff09</span>'
+        : (r.error ? ' <span style="color:var(--err)">'
+            + escHtml(String(r.error).slice(0, 60)) + '</span>' : '');
+      h += '<div style="font-size:11px;margin:2px 0 2px 8px">'
+        + mark + ' ' + escHtml(r.label) + note + '</div>';
+    });
+  }
+  h += '</div>';
+
+  // 2. 副本启动验证
+  var p = (c.reports || {}).prerestart;
+  h += '<div style="margin-bottom:12px">'
+    + '<div style="font-size:12px;font-weight:600;margin-bottom:6px">'
+    + '\u65b0\u4ee3\u7801\u80fd\u4e0d\u80fd\u771f\u8dd1\u8d77\u6765</div>';
+  if(!p){
+    h += '<div style="font-size:11px;color:var(--fg-dim)">'
+      + '\u8fd8\u6ca1\u9a8c\u8bc1</div>';
+  }else{
+    (p.checks || []).forEach(function(ch){
+      var mark = ch.ok ? '<span style="color:var(--ok)">\u2713</span>'
+                       : '<span style="color:var(--err)">\u2717</span>';
+      h += '<div style="font-size:11px;margin:2px 0 2px 8px">'
+        + mark + ' ' + escHtml(ch.label);
+      if(ch.note){
+        h += ' <span style="color:var(--fg-dim)">'
+          + escHtml(ch.note) + '</span>';
+      }
+      h += '</div>';
+    });
+  }
+  h += '</div>';
+
+  // 3. 阻断项与提醒
+  if((rf.blockers || []).length){
+    h += '<div style="margin-bottom:10px;padding:8px 10px;border-radius:4px;'
+      + 'background:var(--warn)18;border-left:2px solid var(--warn)">';
+    rf.blockers.forEach(function(b){
+      h += '<div style="font-size:11px;color:var(--warn)">'
+        + '\u2717 ' + escHtml(b) + '</div>';
+    });
+    h += '</div>';
+  }
+  if((rf.warnings || []).length){
+    h += '<div style="margin-bottom:10px;padding:8px 10px;border-radius:4px;'
+      + 'background:var(--border-soft)">';
+    rf.warnings.forEach(function(w){
+      h += '<div style="font-size:11px;color:var(--fg-mute)">'
+        + '\u26a0 ' + escHtml(w) + '</div>';
+    });
+    h += '</div>';
+  }
+
+  // 4. 副本服务访问入口
+  var inst = c.instance;
+  var alive = inst && inst.alive;
+  var port = inst ? inst.port : (p ? p.port : null);
+
+  h += '<div style="margin-bottom:10px;padding:10px;border-radius:4px;'
+    + 'background:var(--panel-2)">'
+    + '<div style="font-size:11px;color:var(--fg-mute);margin-bottom:6px">'
+    + '\u4f60\u53ef\u4ee5\u81ea\u5df1\u4e0a\u624b\u8bd5\u4e00\u8bd5</div>';
+
+  if(alive && inst){
+    h += '<div style="font-size:11px;margin-bottom:8px">'
+      + '<span style="color:var(--ok)">\u25cf</span> '
+      + '\u65b0\u7248\u672c\u6b63\u5728\u8fd0\u884c\uff1a'
+      + '<a href="' + inst.reviewUrl + '" target="_blank" '
+      + 'style="color:var(--accent)">'
+      + '\u6253\u5f00\u65b0\u7248\u9762\u677f</a>'
+      + '<span style="color:var(--fg-dim)">\uff08\u7aef\u53e3 '
+      + inst.port + '\uff09</span></div>'
+      + '<div style="font-size:11px;margin-bottom:8px">'
+      + '<span style="color:var(--fg-dim)">\u25cf</span> '
+      + '\u65e7\u7248\u672c\u4e5f\u5728\uff0c\u53ef\u5bf9\u6bd4\uff1a'
+      + '<a href="' + (inst.mainUrl || '') + '" target="_blank" '
+      + 'style="color:var(--accent)">\u6253\u5f00\u65e7\u7248\u9762\u677f</a>'
+      + '<span style="color:var(--fg-dim)">\uff08\u7aef\u53e3 '
+      + (inst.mainPort || d.mainPort) + '\uff09</span></div>';
+  }else{
+    h += '<div style="font-size:11px;color:var(--fg-dim);margin-bottom:8px">'
+      + '\u526f\u672c\u670d\u52a1\u672a\u8fd0\u884c\u3002'
+      + '\u70b9\u4e0b\u9762\u6309\u94ae\u542f\u52a8\u540e\u53ef\u4e0a\u624b\u6d4b\u8bd5\u3002</div>';
+  }
+
+  // 按钮行
+  h += '<div style="display:flex;gap:8px;flex-wrap:wrap">';
+  if(!alive){
+    h += '<button type="button" class="env-btn" style="padding:4px 12px;'
+      + 'font-size:11px" onclick="seStart(\'' + seJsEsc(c.path) + '\')">'
+      + '\u542f\u52a8\u65b0\u7248\u672c\u4f9b\u6211\u6d4b\u8bd5</button>';
+  }else{
+    h += '<button type="button" class="env-btn" style="padding:4px 12px;'
+      + 'font-size:11px;background:#21262d" '
+      + 'onclick="seStop(\'' + seJsEsc(c.path) + '\')">'
+      + '\u505c\u6389\u65b0\u7248\u672c</button>';
+  }
+  h += '</div></div>';
+
+  // 5. 审查决定
+  h += '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;'
+    + 'padding-top:10px;border-top:1px solid var(--border)">'
+    + '<span style="font-size:11px;color:var(--fg-mute)">'
+    + '\u770b\u5b8c\u4e86\uff0c\u4f60\u7684\u7ed3\u8bba\uff1a</span>'
+    + '<button type="button" class="env-btn" style="padding:4px 14px;'
+    + 'font-size:11px" onclick="seDecide(\'' + seJsEsc(c.path)
+    + '\',\'approved\')">\u540c\u610f\u5408\u5e76</button>'
+    + '<button type="button" class="env-btn" style="padding:4px 12px;'
+    + 'font-size:11px;background:#21262d" onclick="seDecide(\''
+    + seJsEsc(c.path) + '\',\'changes\')">\u8981\u6c42\u4fee\u6539</button>'
+    + '<button type="button" class="env-btn" style="padding:4px 12px;'
+    + 'font-size:11px;background:#21262d" onclick="seDecide(\''
+    + seJsEsc(c.path) + '\',\'rejected\')">\u9a73\u56de</button>'
+    + '</div>';
+
+  h += '<div style="font-size:10px;color:var(--fg-dim);margin-top:8px">'
+    + '\u6ce8\uff1a\u8fd9\u91cc\u53ea\u8bb0\u5f55\u4f60\u7684\u610f\u89c1\uff0c'
+    + '\u4e0d\u4f1a\u81ea\u52a8\u5408\u5e76\u4ee3\u7801\u3002'
+    + '\u5408\u5e76\u9700\u5728\u4ed3\u5e93\u91cc\u624b\u52a8\u6267\u884c\u3002'
+    + '</div>';
+
+  h += '</div></div>';
+  return h;
+}
+
+function seJsEsc(s){
+  return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function seAction(body){
+  if(SE.busy) return null;
+  SE.busy = true;
+  try{
+    var r = await fetch('/admin/selfevo/action', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    return await r.json();
+  }catch(e){
+    return {ok:false, error:e.message};
+  }finally{
+    SE.busy = false;
+  }
+}
+
+async function seStart(wt){
+  var box = $('seList');
+  if(box) box.innerHTML = '<div style="padding:20px;text-align:center;'
+    + 'color:var(--warn);font-size:12px">'
+    + '\u6b63\u5728\u542f\u52a8\u65b0\u7248\u672c\u2026'
+    + '\u9700\u8981\u7b49 60 \u79d2\u786e\u8ba4\u5b83\u4e0d\u4f1a\u5d29\uff0c'
+    + '\u8bf7\u7a0d\u7b49</div>';
+  var d = await seAction({action:'start', worktree: wt});
+  if(!d || !d.ok){
+    alert('\u542f\u52a8\u5931\u8d25\uff1a' + ((d && d.error) || '\u672a\u77e5\u9519\u8bef'));
+  }
+  seLoad();
+}
+
+async function seStop(wt){
+  await seAction({action:'stop', worktree: wt});
+  seLoad();
+}
+
+async function seDecide(wt, decision){
+  var label = {approved:'\u540c\u610f\u5408\u5e76',
+               changes:'\u8981\u6c42\u4fee\u6539',
+               rejected:'\u9a73\u56de'}[decision] || decision;
+  var note = prompt('\u8bf7\u5199\u4e00\u53e5\u7406\u7531\uff08\u53ef\u7559\u7a7a\uff09\uff1a'
+                    + '\u4f60\u9009\u4e86\u300c' + label + '\u300d');
+  if(note === null) return;
+  var d = await seAction({action:decision, worktree: wt, note:note});
+  if(!d || !d.ok){
+    alert('\u8bb0\u5f55\u5931\u8d25\uff1a' + ((d && d.error) || '\u672a\u77e5\u9519\u8bef'));
+  }
+  seLoad();
+}
+
+
 // ══════════ 权限模式 ══════════
 var PM_DATA = null;
 
@@ -1057,6 +1372,7 @@ function switchTab(name){
   if(name === 'chat') setTimeout(chatLoad, 60);
   if(name === 'permissions') setTimeout(loadPermissions, 60);
   if(name === 'toolset') setTimeout(loadToolset, 60);
+  if(name === 'selfevo') setTimeout(seLoad, 60);
   document.querySelectorAll('.tab-btn').forEach(b => {
     b.classList.toggle('active', b.dataset.tab === name);
   });

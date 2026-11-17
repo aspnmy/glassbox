@@ -1033,6 +1033,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/selfevo':
+            self.handle_selfevo()
         elif p == '/admin/version':
             self.handle_version()
         elif p == '/admin/toolset':
@@ -1085,6 +1087,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
+            return
+        if p == '/admin/selfevo/action':
+            self.handle_selfevo(raw, action=True)
             return
         if p == '/admin/tool/exec':
             self.handle_tool_exec(raw)
@@ -1491,6 +1496,67 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 自我进化审查（给人看的界面后端）──
+    def handle_selfevo(self, raw=None, action=None):
+        """GET  /admin/selfevo           候选列表与验证证据
+           POST /admin/selfevo/action    审查动作
+
+        这个端点的设计目标是「审查员能看懂」：
+        返回的每个字段都尽量翻成人话，不暴露 gitSha/worktree 术语。
+        """
+        try:
+            from core.selfevo import review as RV
+
+            if action:
+                prm = {}
+                if raw:
+                    try:
+                        prm = json.loads(raw.decode('utf-8'))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        prm = {}
+                act = str(prm.get('action') or '').lower()
+                wt = str(prm.get('worktree') or '')
+
+                if act == 'start':
+                    # 为审查拉起副本服务
+                    r = RV.start_review_service(
+                        wt, port=int(prm.get('port') or 0) or None)
+                    self.send_json(200, {
+                        'ok': r.get('ok', False),
+                        'action': act,
+                        'port': r.get('port'),
+                        'url': r.get('reviewUrl') or '',
+                        'checks': r.get('checks') or {},
+                        'error': r.get('error', ''),
+                    })
+                    return
+
+                if act == 'stop':
+                    r = RV.stop_review_service(
+                        wt=wt, port=int(prm.get('port') or 0) or None)
+                    self.send_json(200, {'ok': r.get('ok', False),
+                                         'action': act, 'result': r})
+                    return
+
+                if act in ('approved', 'rejected', 'changes'):
+                    r = RV.mark_decision(wt, act,
+                                         prm.get('note') or '')
+                    self.send_json(200, dict(r, action=act))
+                    return
+
+                self.send_json(400, {'error': {
+                    'message': f'未知动作: {act}'}})
+                return
+
+            # GET：返回候选列表
+            self.send_json(200, RV.overview())
+        except Exception as e:
+            import traceback
+            log(f'selfevo 端点异常: {type(e).__name__}: {e}')
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}',
+                'trace': traceback.format_exc()[-800:]}})
 
     # ── 运行时版本自证 ──
     def handle_version(self):
@@ -3901,11 +3967,43 @@ def main():
         log('模式 干跑（不转发）')
     log('=' * 62)
 
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
+    # ★ 端口必须独占。
+    #   Windows 的 SO_REUSEADDR 语义与 Linux 不同：允许新进程绑一个
+    #   已有进程在监听的端口，造成两个进程同时"监听"、请求随机分流，
+    #   表现为「重启后旧代码仍在响应」。
+    #   只设 allow_reuse_address=False 在 Windows 上不够，
+    #   必须显式设 SO_EXCLUSIVEADDRUSE。
+    import socket as _sock
+
+    class _ExclusiveHTTPServer(ThreadingHTTPServer):
+        daemon_threads = True
+        allow_reuse_address = False
+
+        def server_bind(self):
+            if os.name == 'nt':
+                try:
+                    self.socket.setsockopt(
+                        _sock.SOL_SOCKET,
+                        _sock.SO_EXCLUSIVEADDRUSE, 1)
+                except (AttributeError, OSError):
+                    pass
+            # 跳过 HTTPServer.server_bind 里的 bind 前设置，
+            # 但保留 TCPServer 的 getservername/bind/activate 流程
+            super(ThreadingHTTPServer, self).server_bind()
+
+    try:
+        srv = _ExclusiveHTTPServer((a.host, a.port), Handler)
+    except OSError as e:
+        log(f'端口 {a.port} 无法独占绑定：{e}')
+        log('已有实例在运行时会这样。请先停止旧进程，'
+            '或用 --port 换端口。')
+        return 3
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         log('已停止')
+    finally:
         srv.server_close()
 
 

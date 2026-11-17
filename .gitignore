@@ -58,3 +58,9 @@ _msg.txt
 # smolvm 运行时（1103MB 二进制 + 42MB rootfs，按需下载）
 # 整个目录不入库；部署方式见 docs/VM-MODE-PLAN.md
 smolvm/
+
+# 测试产物
+notes/*.md
+reports/selfevo-*.json
+reports/prerestart-*.json
+reports/restart-*.log

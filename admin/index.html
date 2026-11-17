@@ -30,6 +30,7 @@
     <button class="side-item" data-tab="cost" onclick="switchTab('cost')" title="成本对比"><span class="si-icon">📊</span><span class="si-label">成本对比</span><span class="cnt" id="costCnt" style="display:none">0</span></button>
     <button class="side-item" data-tab="rag" onclick="switchTab('rag')" title="RAG 数据"><span class="si-icon">🗂</span><span class="si-label">RAG 数据</span></button>
     <button class="side-item" data-tab="runtime" onclick="switchTab('runtime')" title="运行环境"><span class="si-icon">🖥</span><span class="si-label">运行环境</span></button>
+    <button class="side-item" data-tab="selfevo" onclick="switchTab('selfevo')" title="自我进化审查"><span class="si-icon">🌱</span><span class="si-label">进化审查</span><span class="cnt" id="seCnt" style="display:none">0</span></button>
     <button class="side-item" data-tab="permissions" onclick="switchTab('permissions')" title="权限模式"><span class="si-icon">🔐</span><span class="si-label">权限模式</span></button>
     <button class="side-item" data-tab="toolset" onclick="switchTab('toolset')" title="工具目录"><span class="si-icon">🧰</span><span class="si-label">工具目录</span></button>
   </nav>
@@ -631,6 +632,18 @@
 <div id="msg"></div>
 
 
+</div>
+
+<div id="paneSelfevo" class="tab-pane">
+  <h1>自我进化审查 <span class="tag">人工环节</span></h1>
+  <div class="sub">
+    AI 修改自己代码后，先在副本里验证，
+    全部通过才会提交到这里等你审查。
+    <b>合不合并由你决定</b>，AI 没有合并权限。
+  </div>
+
+  <div id="seOverview" style="margin:16px 0"></div>
+  <div id="seList"></div>
 </div>
 
 <div id="paneRuntime" class="tab-pane">
