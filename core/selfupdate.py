@@ -156,12 +156,13 @@ def stage(rel, content):
 def staged_files():
     """列出已 stage 的文件（相对路径）。"""
     out = []
-    if not os.path.isdir(STAGING):
+    sd = _staging_dir()
+    if not os.path.isdir(sd):
         return out
-    for root, _d, files in os.walk(_staging_dir()):
+    for root, _d, files in os.walk(sd):
         for f in files:
             p = os.path.join(root, f)
-            out.append(os.path.relpath(p, _staging_dir()).replace('\\', '/'))
+            out.append(os.path.relpath(p, sd).replace('\\', '/'))
     return sorted(out)
 
 
@@ -365,7 +366,7 @@ def list_backups():
     if not os.path.isdir(_backup_dir_root()):
         return []
     out = []
-    for n in sorted(os.listdir(BACKUP), reverse=True):
+    for n in sorted(os.listdir(_backup_dir_root()), reverse=True):
         d = os.path.join(_backup_dir_root(), n)
         if not os.path.isdir(d):
             continue
@@ -406,6 +407,15 @@ def apply_staged():
 
 
 # ══════════ ⑤ restart + ⑥ rollback ══════════
+
+def find_script():
+    """找重启脚本（当前 root 下的 restart.py）。"""
+    for cand in (os.path.join(current_root(), 'restart.py'),
+                 os.path.join(current_root(), 'tools', 'restart.py')):
+        if os.path.exists(cand):
+            return cand
+    return ''
+
 
 def health_ok(port, timeout=8):
     """健康检查（只看进程活着，不足以判定版本）。"""
@@ -741,7 +751,8 @@ def status():
         'staged': staged_files(),
         'backups': list_backups()[:5],
         'restartScript': find_script(),
-        'health': health_ok(),
+        # status 只查主实例健康（副本实例由 prerestart 单独管）
+        'health': health_ok(8788, timeout=3),
     }
 
 

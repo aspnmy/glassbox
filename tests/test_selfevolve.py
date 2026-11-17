@@ -30,6 +30,7 @@
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -41,8 +42,31 @@ sys.path.insert(0, _ROOT)
 BASE = 'http://127.0.0.1:8788'
 SID = 'selfevolve-test'
 
+# T7 用的工具（ChatUI 自带的子集）
+TOOLS = [
+    {'type': 'function', 'function': {
+        'name': 'fs_read', 'description': '读文件',
+        'parameters': {'type': 'object', 'properties': {
+            'path': {'type': 'string'}}, 'required': ['path']}}},
+    {'type': 'function', 'function': {
+        'name': 'fs_write', 'description': '写普通文件',
+        'parameters': {'type': 'object', 'properties': {
+            'path': {'type': 'string'},
+            'content': {'type': 'string'}},
+            'required': ['path', 'content']}}},
+    {'type': 'function', 'function': {
+        'name': 'fs_list', 'description': '列目录',
+        'parameters': {'type': 'object', 'properties': {
+            'path': {'type': 'string'}}}}},
+]
+
 # 测试产物：一个极简的新端点文件
 TEST_FILE = 'server/version_info.py'
+
+# ★ 所有自我进化测试都在 worktree 副本里跑，绝不用主工作副本。
+#   这条是协议 L693 的硬要求：人工审查合并前不得把候选代码
+#   落到主工作副本。测试同理。
+WT_DIR = os.environ.get('GLASSBOX_WT') or ''  # 由 main() 自动创建
 TEST_CONTENT = '''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """由自进化测试生成的模块。"""
@@ -220,117 +244,125 @@ def t4_bad_code():
 
 # ══════════ T5 完整自进化 ══════════
 
+def _se_root():
+    """所有自我进化测试都在 worktree 里跑，绝不用主工作副本。"""
+    from core import selfupdate as SU
+    SU.set_root(WT_DIR)
+    return WT_DIR
+
+
+def _head_sha(wt):
+    return subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=wt,
+                          capture_output=True, text=True,
+                          encoding='utf-8', errors='replace').stdout.strip()
+
+
 def t5_apply():
-    hr('T5  完整自进化：verify → apply → 重启 → 新端点生效')
+    hr('T5  自进化应用：副本内验证 + 版本自证（不碰主工作副本）')
 
-    # 确保副本是好的
-    tool('self_stage', {'path': TEST_FILE, 'content': TEST_CONTENT})
-    v = tool('self_verify', {})
+    from core import selfupdate as SU
+
+    # ① 必须能设到 worktree
+    try:
+        SU.set_root(WT_DIR)
+    except ValueError as e:
+        return record('T5 自进化应用', False, f'无法设到 worktree: {e}')
+
+    # ② 记录主工作副本状态（必须全程不变）
+    proj_probe = os.path.join(_ROOT, TEST_FILE)
+    proj_before = os.path.exists(proj_probe)
+
+    # ③ 暂存 + 校验
+    SU.stage(TEST_FILE, TEST_CONTENT)
+    v = SU.verify()
     if not v.get('ok'):
+        return record('T5 自进化应用', False, f'verify 未通过: {str(v)[:150]}')
+
+    # ④ 应用：副本内替换 + 副本实例启动 + 版本自证
+    print('  调 self_apply（副本内替换 + 副本实例启动 + 版本自证）…')
+    ap = SU.self_apply(restart_service=True, wait=60, keep_instance=True)
+
+    if not ap.get('ok'):
         return record('T5 自进化应用', False,
-                      f'verify 未通过: {str(v)[:150]}')
+                      f'{ap.get("stage")}: {str(ap.get("error"))[:150]}')
 
-    # 应用（含重启）
-    print('  调用 self_apply（会重启服务）…')
-    r = tool('self_apply', {'restart': True, 'wait': 45})
-
-    # 这条请求本身可能因重启而断开，所以只看文件是否落到线上
-    time.sleep(3)
-    live = os.path.join(_ROOT, TEST_FILE)
-    landed = os.path.exists(live)
+    # ⑤ 副本文件落地
+    wt_probe = os.path.join(WT_DIR, TEST_FILE)
+    wt_landed = os.path.exists(wt_probe)
     content_ok = False
-    if landed:
-        with open(live, 'r', encoding='utf-8') as f:
+    if wt_landed:
+        with open(wt_probe, encoding='utf-8') as f:
             content_ok = 'glassbox-selfevolve-ok' in f.read()
 
-    if not landed:
-        return record('T5 自进化应用', False,
-                      f'文件未落到线上; apply 返回 {str(r)[:150]}')
+    # ⑥ 主副本零污染（关键）
+    proj_after = os.path.exists(proj_probe)
+    no_pollution = (proj_before == proj_after) and not proj_after
 
-    # 等健康
-    ok_h, secs = wait_health(45)
-    if not ok_h:
-        return record('T5 自进化应用', False, f'重启后 {secs:.0f}s 未恢复健康')
+    # ⑦ 副本实例活着 + 版本自证
+    port = ap.get('port')
+    inst_ok = False
+    if port:
+        try:
+            with urllib.request.urlopen(
+                    f'http://127.0.0.1:{port}/admin/version',
+                    timeout=15) as r:
+                vd = json.loads(r.read())
+            running = vd.get('gitShaFull') or ''
+            head = _head_sha(WT_DIR)
+            inst_ok = bool(running and running == head)
+            print(f'  副本实例 {port}: gitSha={vd.get("gitSha")} '
+                  f'HEAD={head[:12]}')
+        except Exception as e:
+            print(f'  副本实例不可访问: {type(e).__name__}')
 
-    # 验证新模块能被导入
-    import importlib
-    sys.path.insert(0, _ROOT)
-    ok_import = False
-    try:
-        if 'server.version_info' in sys.modules:
-            del sys.modules['server.version_info']
-        m = importlib.import_module('server.version_info')
-        ok_import = (m.version_string() == 'glassbox-selfevolve-ok')
-    except Exception as e:
-        return record('T5 自进化应用', False,
-                      f'导入新模块失败: {type(e).__name__}: {e}')
+    if port:
+        globals()['_T5_PORT'] = port
 
-    detail = f'文件落地 + 服务恢复({secs:.1f}s) + 模块可导入'
-    return record('T5 自进化应用', content_ok and ok_import, detail)
+    ok = content_ok and no_pollution and inst_ok
+    return record('T5 自进化应用', ok,
+                  f'副本落地={content_ok} 主副本零污染={no_pollution} '
+                  f'版本自证={inst_ok} 端口={port}')
 
-
-# ══════════ T6 回滚 ══════════
 
 def t6_rollback():
-    hr('T6  回滚：撤掉改动，确认恢复')
-    st, body = http_post('/admin/tool/exec',
-                         {'name': 'self_status', 'args': {},
-                          'session_id': SID}, timeout=60)
-    try:
-        d = json.loads(body)
-        backups = (d.get('result') or {}).get('backups') or []
-    except json.JSONDecodeError:
-        backups = []
+    hr('T6  回滚：副本内撤销，主工作副本不受影响')
 
+    from core import selfupdate as SU
+
+    try:
+        SU.set_root(WT_DIR)
+    except ValueError as e:
+        return record('T6 回滚', False, f'无法设到 worktree: {e}')
+
+    st = SU.status()
+    backups = st.get('backups') or []
     if not backups:
         return record('T6 回滚', False, '没有可用备份')
 
     ver = backups[0].get('version')
     print(f'  回滚到 {ver} …')
-    r = tool('self_rollback', {'version': ver})
-    time.sleep(3)
+    r = SU.rollback(ver)
 
-    # 回滚后新文件应被删除或恢复为不存在
-    live = os.path.join(_ROOT, TEST_FILE)
-    gone_or_old = True
-    if os.path.exists(live):
-        with open(live, 'r', encoding='utf-8') as f:
-            gone_or_old = 'glassbox-selfevolve-ok' not in f.read()
+    # 回滚后副本里的探针应被撤销（它是新增文件）
+    wt_probe = os.path.join(WT_DIR, TEST_FILE)
+    removed = not os.path.exists(wt_probe)
 
-    ok_h, _ = wait_health(45)
-    ok = gone_or_old and ok_h
+    # 主副本始终不该有这个文件
+    proj_probe = os.path.join(_ROOT, TEST_FILE)
+    proj_clean = not os.path.exists(proj_probe)
+
+    ok = removed and proj_clean
     return record('T6 回滚', ok,
-                  f'版本 {ver}，新模块已撤销，服务健康'
-                  if ok else '回滚后状态不符')
-
-
-# ══════════ T7 端到端对话 ══════════
-
-TOOLS = [
-    {'type': 'function', 'function': {
-        'name': 'fs_read', 'description': '读文件',
-        'parameters': {'type': 'object', 'properties': {
-            'path': {'type': 'string'}}, 'required': ['path']}}},
-    {'type': 'function', 'function': {
-        'name': 'fs_write', 'description': '写普通文件',
-        'parameters': {'type': 'object', 'properties': {
-            'path': {'type': 'string'},
-            'content': {'type': 'string'}}, 'required': ['path', 'content']}}},
-    {'type': 'function', 'function': {
-        'name': 'fs_list', 'description': '列目录',
-        'parameters': {'type': 'object', 'properties': {
-            'path': {'type': 'string'}}}}},
-]
+                  f'副本探针已撤销={removed} 主副本干净={proj_clean} '
+                  f'(版本 {ver})')
 
 
 def t7_chat_loop():
     hr('T7  端到端对话：让模型自主完成任务')
 
-    # T5/T6 都会重启服务，这里必须等它稳下来
     ok_h, secs = wait_health(60)
     if not ok_h:
-        return record('T7 端到端对话', False,
-                      f'服务 {secs:.0f}s 未就绪')
+        return record('T7 端到端对话', False, f'服务 {secs:.0f}s 未就绪')
     time.sleep(2)
 
     user = ('请在 notes/ai-report.md 写一份简短报告，内容三行：'
@@ -346,7 +378,6 @@ def t7_chat_loop():
     ]
 
     total_calls = 0
-    # 模型常「写完再读一遍校验」，留足轮次（协议要求可观察完整流程）
     for rnd in range(1, 9):
         body = {'messages': msgs, 'tools': TOOLS, 'stream': True,
                 'max_tokens': 1200,
@@ -397,14 +428,11 @@ def t7_chat_loop():
               f' text={len("".join(text))}字符')
 
         if not tcs:
-            # 结束，检查报告文件
             p = os.path.join(_ROOT, 'notes/ai-report.md')
             ok = os.path.exists(p)
             size = os.path.getsize(p) if ok else 0
             return record('T7 端到端对话', ok and total_calls >= 1,
                           f'工具调用 {total_calls} 次，报告 {size}B')
-        if finish == 'tool_calls':
-            pass
 
         msgs.append({'role': 'assistant', 'content': ''.join(text),
                      'tool_calls': [
@@ -428,13 +456,18 @@ def t7_chat_loop():
     return record('T7 端到端对话', False, '轮次耗尽')
 
 
-# ══════════ 清理 ══════════
 
 def cleanup(keep=False):
     if keep:
         print('\n保留测试产物')
         return
     print('\n清理测试产物…')
+    # 清理测试用的 worktree
+    if globals().get('_WT_CREATED') and WT_DIR and os.path.isdir(WT_DIR):
+        import subprocess as _sp
+        _sp.run(['git', 'worktree', 'remove', WT_DIR, '--force'],
+                cwd=_ROOT, capture_output=True)
+        print(f'  移除 worktree {WT_DIR}')
     for p in ('notes/selfevolve-test.md', 'notes/ai-report.md', TEST_FILE):
         f = os.path.join(_ROOT, p)
         if os.path.exists(f):
@@ -473,6 +506,29 @@ def main():
         print('✗ 服务未运行，请先启动 server/main.py')
         return 1
     print('  服务健康 ✓')
+
+    # ── 建独立 worktree 供自我进化测试 ──
+    global WT_DIR
+    if not WT_DIR:
+        import subprocess as _sp
+        import time as _t
+        ts = _t.strftime('%Y%m%d%H%M%S')
+        WT_DIR = os.path.join(os.path.dirname(_ROOT),
+                              f'glassbox-wt-selftest-{ts}')
+        br = f'selftest-{ts}'
+        r = _sp.run(['git', 'worktree', 'add', '-b', br, WT_DIR, 'HEAD'],
+                    cwd=_ROOT, capture_output=True, text=True,
+                    encoding='utf-8', errors='replace')
+        if r.returncode != 0:
+            print(f'✗ 创建 worktree 失败: {r.stderr[:200]}')
+            return 1
+        print(f'  worktree: {WT_DIR}（分支 {br}）')
+        globals()['_WT_CREATED'] = True
+
+    if not os.path.isdir(WT_DIR):
+        print(f'✗ worktree 不存在: {WT_DIR}')
+        return 1
+    print(f'  副本就绪: {WT_DIR}')
 
     tests = [
         ('T1', t1_gate),
