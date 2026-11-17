@@ -301,10 +301,47 @@ def validate(cfg):
     sc = cfg.get('scoring') or {}
     wk = cfg.get('working') or {}
 
-    if not str(sc.get('url') or '').startswith('http'):
-        problems.append('scoring.url 必须以 http 开头')
-    if not sc.get('model'):
-        problems.append('scoring.model 不能为空')
+    # ── 评分模型校验（按后端分别要求）──
+    # backend=laya 时不需要 scoring.url / scoring.model：
+    # 它用的是 governance.laya.url，模型是网关侧固定的决策模型。
+    # 之前这里写死要求 url+model，导致用户选 laya 后
+    # 保存配置永远失败（scoring.url 必须以 http 开头）。
+    _sbe = str(sc.get('backend') or 'openai').lower()
+    # 记录评分后端：留空时**不跟随** laya ——
+    # laya 只适合工具评分。留空等价于用 openai（同一套 scoring.url/model）。
+    _rbe = str(sc.get('recordsBackend') or '').lower()
+    if not _rbe:
+        _rbe = 'openai' if _sbe == 'laya' else _sbe
+    _lay = (cfg.get('governance') or {}).get('laya') or {}
+
+    # 工具评分后端：laya 需要 laya.url，openai 需要 scoring.url+model
+    if _sbe == 'laya':
+        if not str(_lay.get('url') or '').startswith('http'):
+            problems.append(
+                '工具评分后端为 laya 时，governance.laya.url 必须填 http 地址')
+    else:
+        if not str(sc.get('url') or '').startswith('http'):
+            problems.append('scoring.url 必须以 http 开头')
+        if not sc.get('model'):
+            problems.append('scoring.model 不能为空')
+
+    # 记录评分后端：laya 不支持，openai 需要 url+model
+    if _rbe == 'laya':
+        problems.append(
+            'RAG 记录评分不能用 laya（实测对中文无语义区分度），'
+            '请把「记录评分后端」改为 openai 或跟随工具评分后端')
+    elif _rbe == 'openai':
+        # 记录评分用 openai 端点时需要 url + model
+        if not str(sc.get('url') or '').startswith('http'):
+            problems.append(
+                '记录评分需要大模型：scoring.url 必须以 http 开头'
+                '（工具评分用 laya 时，这一项仍要填，供记录评分使用）')
+        if not sc.get('model'):
+            problems.append(
+                '记录评分需要大模型：scoring.model 不能为空'
+                '（工具评分用 laya 时，这一项仍要填，供记录评分使用）')
+
+    # ── 工作模型校验 ──
     if not str(wk.get('url') or '').startswith('http'):
         problems.append('working.url 必须以 http 开头')
     if not wk.get('model'):

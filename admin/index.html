@@ -32,7 +32,6 @@
     <button class="side-item" data-tab="runtime" onclick="switchTab('runtime')" title="运行环境"><span class="si-icon">🖥</span><span class="si-label">运行环境</span></button>
     <button class="side-item" data-tab="selfevo" onclick="switchTab('selfevo')" title="自我进化审查"><span class="si-icon">🌱</span><span class="si-label">进化审查</span><span class="cnt" id="seCnt" style="display:none">0</span></button>
     <button class="side-item" data-tab="permissions" onclick="switchTab('permissions')" title="权限模式"><span class="si-icon">🔐</span><span class="si-label">权限模式</span></button>
-    <button class="side-item" data-tab="toolset" onclick="switchTab('toolset')" title="工具目录"><span class="si-icon">🧰</span><span class="si-label">工具目录</span></button>
   </nav>
   <div id="sideFoot">
     <button class="side-item" onclick="toggleTheme()" title="切换明暗主题">
@@ -195,7 +194,7 @@
   </div>
   <div style="flex:1.2">
     <label for="s_rbackend">记录评分后端 <span class="en">recordsBackend</span></label>
-    <select id="s_rbackend">
+    <select id="s_rbackend" onchange="toggleScoringBackend()">
       <option value="">跟随工具评分后端</option>
       <option value="openai">OpenAI 兼容（推荐）</option>
       <option value="laya">laya（不推荐）</option>
@@ -851,7 +850,7 @@
 <div class="row">
   <div>
     <label for="ts_sk">接口密钥 <span class="en">toolsetSk</span></label>
-    <input id="ts_sk" type="password" placeholder="留空=不带鉴权头">
+    <form onsubmit="return false" style="display:contents"><input id="ts_sk" type="password" autocomplete="new-password" placeholder="留空=不带鉴权头"></form>
     <div class="hint">会以 x-litellm-api-key 头发送</div>
   </div>
   <div>

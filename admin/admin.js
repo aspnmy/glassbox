@@ -1506,7 +1506,8 @@ function switchTab(name){
   if(name === 'runtime') setTimeout(loadRuntime, 60);
   if(name === 'chat') setTimeout(chatLoad, 60);
   if(name === 'permissions') setTimeout(loadPermissions, 60);
-  if(name === 'toolset') setTimeout(loadToolset, 60);
+  // 工具目录配置在「设置」页内（不是独立页）
+  if(name === 'settings') setTimeout(loadToolset, 80);
   if(name === 'selfevo') setTimeout(seLoad, 60);
   if(name === 'cost') setTimeout(loadCost, 60);
   if(name === 'rag'){ setTimeout(function(){ loadRag(0); loadRagTopics(); }, 60); }
@@ -2018,10 +2019,18 @@ async function envAction(action){
 
 function toggleScoringBackend(){
   var be = ($('s_backend') || {}).value || 'openai';
+  var rbeRaw = ($('s_rbackend') || {}).value || '';
+  // 记录评分后端留空时：工具用 laya 则记录默认走 openai（laya 不适合记录）
+  var rbe = rbeRaw || (be === 'laya' ? 'openai' : be);
   var oBox = $('scoringOpenAIBox');
   var lBox = $('scoringLayaBox');
   var tip = $('s_backendTip');
-  if(oBox) oBox.style.display = (be === 'openai') ? 'block' : 'none';
+
+  // ★ OpenAI 那组输入框（url/sk/model）必须满足两个后端中任一需要它：
+  //   工具评分用 openai，或记录评分用 openai（含留空推导出的 openai）。
+  //   否则用户选 laya 后这组被隐藏，记录评分就没法填大模型了。
+  var needOpenAI = (be === 'openai') || (rbe === 'openai');
+  if(oBox) oBox.style.display = needOpenAI ? 'block' : 'none';
   if(lBox) lBox.style.display = (be === 'laya') ? 'block' : 'none';
 
   // 两个后端的阈值各自独立，切换时不做覆盖：
