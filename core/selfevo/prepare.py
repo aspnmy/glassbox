@@ -121,6 +121,49 @@ def _dir_size_mb(path):
     return round(total / 1048576, 1)
 
 
+def _is_default_config(path):
+    """判断副本配置是否还是「未改动过的默认值」。
+
+    做法：与 core/config.py 里的 DEFAULTS 比对关键字段。
+    全部一致 → 认为没人改过 → 可以安全覆盖。
+    """
+    try:
+        with open(path, encoding='utf-8') as f:
+            cur = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return True         # 读不出来就当默认，可覆盖
+
+    # 在子进程里拿 DEFAULTS，避免污染当前进程配置缓存
+    code = (
+        'import sys, json\n'
+        f'sys.path.insert(0, {_proj()!r})\n'
+        'from core import config as CFG\n'
+        'd = CFG.DEFAULTS if hasattr(CFG, "DEFAULTS") else {}\n'
+        'print(json.dumps(d, ensure_ascii=False))\n'
+    )
+    try:
+        r = subprocess.run(
+            [sys.executable, '-c', code], cwd=_proj(),
+            capture_output=True, text=True, timeout=30,
+            encoding='utf-8', errors='replace',
+            env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
+        defaults = json.loads(r.stdout) if r.stdout.strip() else {}
+    except Exception:
+        return False        # 拿不到默认值 → 保守不覆盖
+
+    if not defaults:
+        return False
+
+    # 比对几个能反映「是否被配置过」的关键字段
+    for sec in ('working', 'scoring', 'embedding'):
+        dv = defaults.get(sec) or {}
+        cv = cur.get(sec) or {}
+        for k in ('model', 'url'):
+            if k in dv and dv.get(k) != cv.get(k):
+                return False    # 有差异 = 被配置过
+    return True
+
+
 def ensure(wt, force_copy_db=False, progress=None):
     """确保副本有完整的运行环境。
 
@@ -250,16 +293,36 @@ def ensure(wt, force_copy_db=False, progress=None):
             result['errors'].append(f'{name}: {e}')
             _p('copy', False, f'{name} 复制失败: {e}')
 
-    # ══ ④ 可选配置（缺了就复制，供副本独立改配置）══
+    # ══ ④ 配置文件 → 继承主副本 ══
+    #    副本必须与主副本行为一致，否则审查没有意义。
+    #    但服务器首次启动若没配置会自动生成「默认配置」
+    #    （默认 working.model 可能是余额不足的型号），
+    #    所以：只要副本配置看起来还是默认值，就用主副本的覆盖。
+    #    用户若在副本面板改过配置，就不再覆盖。
     for name in OPTIONAL_COPIED:
         src = os.path.join(src_gb, name)
         dst = os.path.join(dst_gb, name)
-        if os.path.exists(src) and not os.path.exists(dst):
+        if not os.path.exists(src):
+            continue
+        if not os.path.exists(dst):
             try:
                 shutil.copy2(src, dst)
                 result['copied'].append(name)
-            except OSError:
-                pass
+                _p('config', True, f'{name} 已继承主副本')
+            except OSError as e:
+                result['errors'].append(f'{name}: {e}')
+            continue
+
+        # 已存在 → 判断是否还是默认值
+        if _is_default_config(dst):
+            try:
+                shutil.copy2(src, dst)
+                result['copied'].append(f'{name}（覆盖默认值）')
+                _p('config', True, f'{name} 是默认值，已用主副本配置覆盖')
+            except OSError as e:
+                result['errors'].append(f'{name}: {e}')
+        else:
+            result['skipped'].append(f'{name}（副本已自定义，保留）')
 
     # ══ ⑤ 验证：副本的路径解析必须全指向项目内 ══
     ver = verify(wt)
