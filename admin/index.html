@@ -213,8 +213,17 @@
 <div class="row">
   <div>
     <label for="s_model">模型名称 <span class="en">model</span></label>
-    <input id="s_model" placeholder="aspnmy/qwen3.8-27b-local">
-    <div class="hint">建议用本地小模型，零成本</div>
+    <div style="display:flex;gap:6px">
+      <input id="s_model" list="s_model_list" style="flex:1"
+             placeholder="点右侧「探测」从网关拉取，不要手写">
+      <button type="button" class="env-btn" style="padding:4px 10px;
+              font-size:11px;white-space:nowrap"
+              onclick="probeModels('scoring')">探测</button>
+    </div>
+    <datalist id="s_model_list"></datalist>
+    <div class="hint" id="s_model_hint">
+      必须从网关实际支持的模型里选，不要填别的环境的模型名
+    </div>
   </div>
   <div>
     <label for="s_chunk">每片工具数 <span class="en">maxPerChunk</span></label>
@@ -417,8 +426,17 @@
 <div class="hint">工作模型的 API Key</div>
 
 <label for="w_model">模型名称 <span class="en">model</span></label>
-<input id="w_model" placeholder="aspnmy/deepseek-v4-flash">
-<div class="hint">建议用大上下文快模型，治理后请求已很精简</div>
+<div style="display:flex;gap:6px">
+  <input id="w_model" list="w_model_list" style="flex:1"
+         placeholder="点右侧「探测」从网关拉取，不要手写">
+  <button type="button" class="env-btn" style="padding:4px 10px;
+          font-size:11px;white-space:nowrap"
+          onclick="probeModels('working')">探测</button>
+</div>
+<datalist id="w_model_list"></datalist>
+<div class="hint" id="w_model_hint">
+  必须从网关实际支持的模型里选，不要填别的环境的模型名
+</div>
 
 <h2>③ 向量模型 <span class="tag">本地 ONNX 或外部 API</span></h2>
 <div class="hint">向量模型用于历史检索的语义路。本地不可用时可以接外部服务。</div>
@@ -781,16 +799,45 @@
   <b>没有这种网关的用户留空即可</b>，ChatUI 只用自己内置的工具，功能不受影响。
 </div>
 
+<div class="hint" style="background:var(--panel-2);padding:10px 12px;
+     border-radius:4px;margin-bottom:12px;line-height:1.9">
+  <b>接口路径形式</b>（必须按此形态填写，本组件不内置任何地址）<br>
+  <code>http://&lt;网关主机:端口&gt;/toolset/&lt;toolset名称&gt;/mcp</code>
+  <br><br>
+  填两个字段，组件自动拼成上面的完整路径：
+  <br>· <b>网关地址</b> = <code>http://网关主机:端口</code>（不含 /toolset）
+  <br>· <b>toolset 名称</b> = 网关上的工具集名，如 <code>image_compress_mcp</code>
+  <br><br>
+  <b>协议</b>：标准 MCP over HTTP，先 <code>initialize</code> 再
+  <code>tools/list</code><br>
+  <b>认证头</b>：<code>x-litellm-api-key: Bearer &lt;密钥&gt;</code>
+  （<span style="color:var(--warn)">不是 Authorization</span>，
+  用错会得到 tools 为空的空壳响应）
+</div>
+
 <div class="row">
   <div>
-    <label for="ts_url">工具目录接口 <span class="en">toolsetUrl</span></label>
-    <input id="ts_url" placeholder="留空=不启用，如 http://10.168.3.123:31400/v1/toolset">
-    <div class="hint">填 /v1 或完整 /v1/toolset 都行，自动补全</div>
+    <label for="ts_url">网关地址 <span class="en">toolsetUrl</span></label>
+    <input id="ts_url" placeholder="http://网关主机:端口">
+    <div class="hint">只填到端口，如 http://10.168.3.123:31400</div>
   </div>
+  <div>
+    <label for="ts_name">toolset 名称 <span class="en">toolsetName</span></label>
+    <input id="ts_name" placeholder="如 image_compress_mcp">
+    <div class="hint">网关上的工具集名称，拼在 /toolset/&lt;名称&gt;/mcp</div>
+  </div>
+</div>
+
+<div class="row">
   <div>
     <label for="ts_sk">接口密钥 <span class="en">toolsetSk</span></label>
     <input id="ts_sk" type="password" placeholder="留空=不带鉴权头">
-    <div class="hint">部分网关不需要</div>
+    <div class="hint">会以 x-litellm-api-key 头发送</div>
+  </div>
+  <div>
+    <label>目录状态</label>
+    <div id="ts_state" style="font-size:11px;padding:7px 0;
+         color:var(--fg-dim)">未检测</div>
   </div>
 </div>
 
@@ -798,13 +845,20 @@
   <div>
     <label for="ts_cache">缓存秒数 <span class="en">toolsetCacheSec</span></label>
     <input id="ts_cache" type="number" value="3600" min="0">
-    <div class="hint">目录变动不频繁，缓存避免每次会话都拉</div>
+    <div class="hint">只缓存成功结果；失败不缓存，改完配置立即生效</div>
   </div>
   <div>
-    <label>目录状态</label>
-    <div id="ts_state" style="font-size:11px;padding:7px 0;
-         color:var(--fg-dim)">未检测</div>
+    <label for="ts_fallback">公共目录兜底 <span class="en">toolsetFallbackUrl</span></label>
+    <input id="ts_fallback" placeholder="留空=不兜底">
+    <div class="hint">网关不可用时回退到此地址（本项目维护的公共清单）</div>
   </div>
+</div>
+
+<div class="hint" style="margin-top:8px">
+  <b>验证方法</b>（三步，任一步失败会有明确提示）<br>
+  ① 点「测试拉取」→ 组件发 initialize 握手<br>
+  ② 握手成功 → 自动发 tools/list 取清单<br>
+  ③ 显示「服务名 + 工具数」即通过；失败会说明卡在哪一步
 </div>
 
 <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">

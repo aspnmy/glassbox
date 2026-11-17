@@ -67,9 +67,14 @@ DEFAULTS = {
         #   openai  OpenAI 兼容接口（分片并发，准确但不稳定）
         #   laya    fastapi/laya 决策模型（一次全量，快但精度有限）
         'backend': 'openai',
-        'url': 'http://10.168.3.123:31400/v1',
+        # url/sk/model 默认全部留空 —— 模型名绝不能硬编码。
+        # 不同用户的内网网关有不同模型，写死会导致：
+        #   ① 用户环境没有该模型 → 每次评分都 500/超时
+        #   ② 该模型下线后代码还在调它
+        # 正确做法：面板「探测可用模型」拉 /v1/models，用户自己选。
+        'url': '',
         'sk': '',
-        'model': 'aspnmy/qwen3.8-27b-local',
+        'model': '',
         'maxPerChunk': 25,
         'concurrency': 6,
         'timeoutMs': 30000,
@@ -85,9 +90,10 @@ DEFAULTS = {
         'enabled': True,
     },
     'working': {
-        'url': 'http://10.168.3.123:31400/v1',
+        # 同 scoring：模型名由用户在面板选择，不硬编码
+        'url': '',
         'sk': '',
-        'model': 'aspnmy/deepseek-v4-flash',
+        'model': '',
         'timeoutMs': 600000,
     },
     'embedding': {
@@ -122,6 +128,9 @@ DEFAULTS = {
         # 但这不是所有用户都有的能力 —— 单机用户没有这种网关。
         # 所以留空即不启用，ChatUI 只用自己内置的 7 个工具。
         'toolsetUrl': '',
+        # toolset 名称：端点形态为 <url>/toolset/<name>/mcp
+        # 已知值：image_compress_mcp（3 个图片处理工具）
+        'toolsetName': '',
         'toolsetSk': '',
         'toolsetCacheSec': 3600,
         'toolsetEnabled': True,

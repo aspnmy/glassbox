@@ -1033,6 +1033,8 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_cost()
         elif p == '/admin/endpoint':
             self.handle_endpoint_info()
+        elif p == '/admin/models/probe':
+            self.handle_models_probe()
         elif p == '/admin/selfevo':
             self.handle_selfevo()
         elif p == '/admin/version':
@@ -1087,6 +1089,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if p == '/admin/rag/consolidate':
             self.handle_rag_consolidate(raw)
+            return
+        if p == '/admin/models/probe':
+            self.handle_models_probe(raw)
             return
         if p == '/admin/selfevo/action':
             self.handle_selfevo(raw, action=True)
@@ -1497,6 +1502,100 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
 
+    # ── 探测可用模型 ──
+    def handle_models_probe(self, raw=None):
+        """GET  /admin/models/probe?role=working|scoring
+           POST /admin/models/probe  {role, url, sk}
+
+        拉上游 /v1/models，返回可选模型清单。
+        这样用户不必手写模型名 —— 模型名绝不该硬编码。
+        """
+        import urllib.error
+        import urllib.request
+
+        try:
+            role = 'working'
+            url = ''
+            sk = ''
+
+            qs = up.urlparse(self.path).query
+            if qs:
+                q = up.parse_qs(qs)
+                role = (q.get('role') or ['working'])[0]
+                url = (q.get('url') or [''])[0]
+                sk = (q.get('sk') or [''])[0]
+
+            if raw:
+                try:
+                    prm = json.loads(raw.decode('utf-8'))
+                    role = prm.get('role') or role
+                    url = prm.get('url') or url
+                    sk = prm.get('sk') or sk
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+
+            cfg = CFG.load()
+            if not url:
+                sec = cfg.get(role) or {}
+                url = str(sec.get('url') or '')
+                sk = sk or str(sec.get('sk') or '')
+
+            if not url:
+                self.send_json(400, {'error': {
+                    'message': f'{role}.url 未配置，请先填写接口地址'}})
+                return
+
+            u = url.rstrip('/')
+            if not u.endswith('/v1'):
+                u += '/v1'
+            u += '/models'
+
+            headers = {'Accept': 'application/json'}
+            if sk:
+                headers['Authorization'] = 'Bearer ' + sk
+
+            req = urllib.request.Request(u, headers=headers, method='GET')
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    data = json.loads(r.read().decode('utf-8', 'replace'))
+            except urllib.error.HTTPError as e:
+                detail = e.read()[:300].decode('utf-8', 'replace')
+                self.send_json(200, {
+                    'ok': False, 'role': role, 'models': [],
+                    'error': f'HTTP {e.code}: {detail}'})
+                return
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                self.send_json(200, {
+                    'ok': False, 'role': role, 'models': [],
+                    'error': f'{type(e).__name__}: {e}'})
+                return
+
+            items = data.get('data') if isinstance(data, dict) else data
+            models = []
+            for it in (items or []):
+                if not isinstance(it, dict):
+                    continue
+                mid = it.get('id') or it.get('model')
+                if not mid:
+                    continue
+                models.append({
+                    'id': mid,
+                    'ownedBy': it.get('owned_by') or '',
+                    'maxInput': it.get('max_input_tokens'),
+                    'maxOutput': it.get('max_output_tokens'),
+                })
+
+            cur = str((cfg.get(role) or {}).get('model') or '')
+            self.send_json(200, {
+                'ok': True, 'role': role, 'source': u,
+                'count': len(models), 'models': models,
+                'current': cur,
+                'currentAvailable': any(m['id'] == cur for m in models),
+            })
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
     # ── 自我进化审查（给人看的界面后端）──
     def handle_selfevo(self, raw=None, action=None):
         """GET  /admin/selfevo           候选列表与验证证据
@@ -1643,124 +1742,467 @@ class Handler(BaseHTTPRequestHandler):
 
     # ── 工具目录（可选环节）──
     def handle_toolset(self):
-        """从配置的 llm-gw 拉工具目录。
+        """从网关拉工具目录（MCP over HTTP）。
 
-        原理：网关只提供「名字 + 摘要 + 参数名」，没有工具本体。
-        客户端拿到目录后，按 schema 自己构建实现并注册
-        （ChatUI 的 absorbTool）。
+        真实协议（历史纠错）
+        ====================
+          端点不是 /v1/toolset，而是 /toolset/<name>/mcp
+          标准 MCP：initialize → tools/list
+          认证头是 x-litellm-api-key: Bearer <sk>（不是 Authorization）
 
-        这是可选环节：toolsetUrl 为空 → 直接返回空，不报错。
-        单机用户没有这种网关，不填即可，ChatUI 只用内置工具。
+        三级降级
+        ========
+          ① 用户配的网关（governance.toolsetUrl + toolsetName）
+          ② GitHub 公共目录（catalog/tools.json，本项目维护）
+          ③ 都不可用 → enabled=false，客户端用内置工具，不报错
+
+        返回的 tools 只有元数据（name/description/inputSchema），
+        没有工具本体 —— 本体在执行端，客户端按 schema 自己吸收。
         """
+        import urllib.error
+        import urllib.request
+
         try:
             cfg = CFG.load()
             gov = cfg.get('governance') or {}
-            url = str(gov.get('toolsetUrl') or '').strip()
+            base = str(gov.get('toolsetUrl') or '').strip()
+            name = str(gov.get('toolsetName') or '').strip()
+            sk = str(gov.get('toolsetSk') or '').strip()
 
-            if not url:
+            if not base:
                 self.send_json(200, {
                     'ok': True, 'enabled': False,
                     'tools': [], 'count': 0,
-                    'note': '未配置 toolsetUrl，不启用工具目录（使用客户端内置工具）',
+                    'note': ('未配置工具目录地址，使用客户端内置工具。'
+                             '内网用户请填 http://10.168.3.123:31400 '
+                             '并指定 toolset 名称。'),
                 })
                 return
 
             if not gov.get('toolsetEnabled', True):
                 self.send_json(200, {
-                    'ok': True, 'enabled': False,
-                    'tools': [], 'count': 0,
+                    'ok': True, 'enabled': False, 'tools': [], 'count': 0,
                     'note': 'toolsetEnabled=false，已停用',
                 })
                 return
 
-            # 带缓存：目录变动不频繁，避免每个会话都拉
+            # 缓存：只缓存「成功」结果。
+            # 失败绝不缓存 —— 否则用户改对配置后，仍要等缓存过期
+            # 才能生效（实测踩过：改成正确地址后依然返回旧的 404，
+            # 因为之前那次失败被缓存了 1 小时）。
             cache_sec = int(gov.get('toolsetCacheSec') or 3600)
             now = time.time()
             ck = '_toolset_cache'
             cached = getattr(self.__class__, ck, None)
-            if cached and (now - cached.get('at', 0)) < cache_sec:
+            if (cached and cached.get('ok')
+                    and (now - cached.get('at', 0)) < cache_sec):
                 self.send_json(200, dict(cached['data'], cached=True))
                 return
 
-            # 组装请求
+            b = base.rstrip('/')
+            if not name:
+                self.send_json(200, {
+                    'ok': True, 'enabled': False, 'tools': [], 'count': 0,
+                    'note': ('已配地址但未填 toolset 名称。'
+                             '端点形态为 '
+                             f'{b}/toolset/<名称>/mcp'),
+                })
+                return
+
+            url = f'{b}/toolset/{name}/mcp'
+            headers = {
+                # ★ 关键：认证头是 x-litellm-api-key，用 Authorization
+                #   会得到「tools 为空」的空壳响应（不报错，很难查）
+                'x-litellm-api-key': 'Bearer ' + (sk or ''),
+                'Content-Type': 'application/json',
+                'Accept': 'application/json, text/event-stream',
+            }
+
+            def _mcp(method, params, req_id):
+                """发一次 JSON-RPC 请求，解析 SSE 或裸 JSON。"""
+                body = json.dumps({
+                    'jsonrpc': '2.0', 'id': req_id,
+                    'method': method, 'params': params or {},
+                }).encode('utf-8')
+                rq = urllib.request.Request(url, data=body, method='POST',
+                                            headers=headers)
+                with urllib.request.urlopen(rq, timeout=40) as rr:
+                    raw = rr.read().decode('utf-8', 'replace')
+                for line in raw.splitlines():
+                    if line.startswith('data: '):
+                        try:
+                            return json.loads(line[6:])
+                        except json.JSONDecodeError:
+                            continue
+                try:
+                    return json.loads(raw)
+                except json.JSONDecodeError:
+                    return {'error': {'parse': raw[:200]}}
+
+            attempts = []
+            try:
+                ini = _mcp('initialize', {
+                    'protocolVersion': '2024-11-05',
+                    'capabilities': {},
+                    'clientInfo': {'name': 'glassbox', 'version': '1.0'},
+                }, 1)
+                if 'error' in ini:
+                    attempts.append({'stage': 'initialize',
+                                     'error': str(ini['error'])[:200]})
+                    raise RuntimeError(str(ini['error'])[:200])
+
+                info = (ini.get('result') or {}).get('serverInfo') or {}
+
+                lst = _mcp('tools/list', {}, 2)
+                if 'error' in lst:
+                    attempts.append({'stage': 'tools/list',
+                                     'error': str(lst['error'])[:200]})
+                    raise RuntimeError(str(lst['error'])[:200])
+
+                tools_raw = (lst.get('result') or {}).get('tools') or []
+                attempts.append({'stage': 'ok', 'ok': True,
+                                 'count': len(tools_raw)})
+            except (urllib.error.HTTPError, urllib.error.URLError,
+                    TimeoutError, OSError, RuntimeError) as e:
+                attempts.append({'stage': 'transport',
+                                 'error': f'{type(e).__name__}: '
+                                          f'{str(e)[:150]}'})
+                tools_raw = None
+
+            # ① 网关成功 → 用它
+            if tools_raw is not None:
+                norm = []
+                for t in tools_raw:
+                    if not isinstance(t, dict):
+                        continue
+                    nm = t.get('name')
+                    if not nm:
+                        continue
+                    norm.append({
+                        'name': nm,
+                        'description': str(t.get('description') or '')[:600],
+                        # MCP 用 inputSchema，OpenAI 用 parameters
+                        'inputSchema': t.get('inputSchema') or {},
+                    })
+                out = {
+                    'ok': True, 'enabled': True,
+                    'source': 'gateway', 'sourceLabel': '网关',
+                    'serverName': info.get('name', ''),
+                    'serverVersion': info.get('version', ''),
+                    'endpoint': url, 'toolset': name,
+                    'count': len(norm), 'tools': norm,
+                    'at': int(now), 'attempts': attempts,
+                    'fellBack': False,
+                }
+                setattr(self.__class__, ck, {'at': now, 'data': out})
+                log(f'工具目录已拉取: {name} {len(norm)} 个（{url}）')
+                self.send_json(200, out)
+                return
+
+            # ② 回退 GitHub 公共目录
+            allow_fb = bool(gov.get('toolsetAllowFallback', True))
+            fb_url = str(gov.get('toolsetFallbackUrl') or '').strip()
+            if allow_fb and fb_url:
+                try:
+                    rq = urllib.request.Request(
+                        fb_url,
+                        headers={'Accept': 'application/json',
+                                 'User-Agent': 'GlassBox/1.0'},
+                        method='GET')
+                    with urllib.request.urlopen(rq, timeout=30) as rr:
+                        data = json.loads(
+                            rr.read().decode('utf-8', 'replace'))
+                    items = (data.get('tools')
+                             if isinstance(data, dict) else data) or []
+                    norm = []
+                    for t in items:
+                        if not isinstance(t, dict):
+                            continue
+                        nm = t.get('name')
+                        if not nm:
+                            continue
+                        norm.append({
+                            'name': nm,
+                            'description':
+                                str(t.get('description') or '')[:600],
+                            'inputSchema': (t.get('parameters')
+                                            or t.get('inputSchema') or {}),
+                        })
+                    out = {
+                        'ok': True, 'enabled': True,
+                        'source': 'github',
+                        'sourceLabel': '公共目录',
+                        'endpoint': fb_url,
+                        'count': len(norm), 'tools': norm,
+                        'at': int(now), 'attempts': attempts,
+                        'fellBack': True,
+                        'note': ('网关不可用，已回退到公共目录。'
+                                 '如需用自己的工具集，请在面板填写正确的'
+                                 ' toolset 名称。'),
+                    }
+                    setattr(self.__class__, ck, {'at': now, 'data': out})
+                    log(f'工具目录回退公共目录: {len(norm)} 个')
+                    self.send_json(200, out)
+                    return
+                except Exception as e:
+                    attempts.append({'stage': 'github',
+                                     'error': f'{type(e).__name__}: '
+                                              f'{str(e)[:120]}'})
+
+            # ③ 全失败 → 降级为内置工具（不报错）
+            self.send_json(200, {
+                'ok': True, 'enabled': False,
+                'tools': [], 'count': 0,
+                'attempts': attempts,
+                'note': ('工具目录全部不可用，已降级为使用客户端内置工具'
+                         '（功能不受影响）。'),
+            })
+        except Exception as e:
+            import traceback
+            log(f'toolset 异常: {type(e).__name__}: {e}')
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}',
+                'trace': traceback.format_exc()[-600:]}})
+
+    # ── 探测可用模型 ──
+    def handle_models_probe(self, raw=None):
+        """GET  /admin/models/probe?role=working|scoring
+           POST /admin/models/probe  {role, url, sk}
+
+        拉上游 /v1/models，返回可选模型清单。
+        这样用户不必手写模型名 —— 模型名绝不该硬编码。
+        """
+        import urllib.error
+        import urllib.request
+
+        try:
+            role = 'working'
+            url = ''
+            sk = ''
+
+            qs = up.urlparse(self.path).query
+            if qs:
+                q = up.parse_qs(qs)
+                role = (q.get('role') or ['working'])[0]
+                url = (q.get('url') or [''])[0]
+                sk = (q.get('sk') or [''])[0]
+
+            if raw:
+                try:
+                    prm = json.loads(raw.decode('utf-8'))
+                    role = prm.get('role') or role
+                    url = prm.get('url') or url
+                    sk = prm.get('sk') or sk
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    pass
+
+            cfg = CFG.load()
+            if not url:
+                sec = cfg.get(role) or {}
+                url = str(sec.get('url') or '')
+                sk = sk or str(sec.get('sk') or '')
+
+            if not url:
+                self.send_json(400, {'error': {
+                    'message': f'{role}.url 未配置，请先填写接口地址'}})
+                return
+
             u = url.rstrip('/')
-            if not u.endswith('/v1/toolset'):
-                if u.endswith('/v1'):
-                    u += '/toolset'
-                else:
-                    u += '/v1/toolset'
+            if not u.endswith('/v1'):
+                u += '/v1'
+            u += '/models'
 
             headers = {'Accept': 'application/json'}
-            sk = str(gov.get('toolsetSk') or '').strip()
             if sk:
                 headers['Authorization'] = 'Bearer ' + sk
 
-            req = urllib.request.Request(u, headers=headers,
-                                         method='GET')
+            req = urllib.request.Request(u, headers=headers, method='GET')
             try:
                 with urllib.request.urlopen(req, timeout=30) as r:
-                    raw = r.read()
+                    data = json.loads(r.read().decode('utf-8', 'replace'))
             except urllib.error.HTTPError as e:
-                detail = e.read()[:300]
+                detail = e.read()[:300].decode('utf-8', 'replace')
                 self.send_json(200, {
-                    'ok': False, 'enabled': True,
-                    'tools': [], 'count': 0,
-                    'error': f'HTTP {e.code}: '
-                             f'{detail.decode("utf-8", "replace")}',
-                })
+                    'ok': False, 'role': role, 'models': [],
+                    'error': f'HTTP {e.code}: {detail}'})
                 return
             except (urllib.error.URLError, TimeoutError, OSError) as e:
                 self.send_json(200, {
-                    'ok': False, 'enabled': True,
-                    'tools': [], 'count': 0,
-                    'error': f'{type(e).__name__}: {e}',
-                })
+                    'ok': False, 'role': role, 'models': [],
+                    'error': f'{type(e).__name__}: {e}'})
                 return
 
-            try:
-                data = json.loads(raw.decode('utf-8'))
-            except (ValueError, UnicodeDecodeError) as e:
-                self.send_json(200, {
-                    'ok': False, 'enabled': True,
-                    'tools': [], 'count': 0,
-                    'error': f'返回非 JSON: {e}',
-                })
-                return
-
-            # 归一化：兼容 {tools:[...]} / [...]
-            items = data.get('tools') if isinstance(data, dict) else data
-            if not isinstance(items, list):
-                items = []
-
-            norm = []
-            for t in items:
-                if not isinstance(t, dict):
+            items = data.get('data') if isinstance(data, dict) else data
+            models = []
+            for it in (items or []):
+                if not isinstance(it, dict):
                     continue
-                fn = t.get('function') if isinstance(
-                    t.get('function'), dict) else t
-                nm = fn.get('name') or t.get('name')
-                if not nm:
+                mid = it.get('id') or it.get('model')
+                if not mid:
                     continue
-                norm.append({
-                    'name': nm,
-                    'description': (fn.get('description') or '')[:600],
-                    'parameters': fn.get('parameters') or {},
+                models.append({
+                    'id': mid,
+                    'ownedBy': it.get('owned_by') or '',
+                    'maxInput': it.get('max_input_tokens'),
+                    'maxOutput': it.get('max_output_tokens'),
                 })
 
-            out = {
-                'ok': True, 'enabled': True,
-                'count': len(norm), 'tools': norm,
-                'source': u, 'at': int(now),
-            }
-            setattr(self.__class__, ck, {'at': now, 'data': out})
-            log(f'工具目录已拉取: {len(norm)} 个（{u}）')
-            self.send_json(200, out)
+            cur = str((cfg.get(role) or {}).get('model') or '')
+            self.send_json(200, {
+                'ok': True, 'role': role, 'source': u,
+                'count': len(models), 'models': models,
+                'current': cur,
+                'currentAvailable': any(m['id'] == cur for m in models),
+            })
         except Exception as e:
-            log(f'toolset 端点异常: {type(e).__name__}: {e}')
             self.send_json(500, {'error': {
                 'message': f'{type(e).__name__}: {e}'}})
 
-    # ── 内嵌 Chat UI 的工具执行 ──
+    # ── 自我进化审查（给人看的界面后端）──
+    def handle_selfevo(self, raw=None, action=None):
+        """GET  /admin/selfevo           候选列表与验证证据
+           POST /admin/selfevo/action    审查动作
+
+        这个端点的设计目标是「审查员能看懂」：
+        返回的每个字段都尽量翻成人话，不暴露 gitSha/worktree 术语。
+        """
+        try:
+            from core.selfevo import review as RV
+
+            if action:
+                prm = {}
+                if raw:
+                    try:
+                        prm = json.loads(raw.decode('utf-8'))
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        prm = {}
+                act = str(prm.get('action') or '').lower()
+                wt = str(prm.get('worktree') or '')
+
+                if act == 'start':
+                    # 为审查拉起副本服务
+                    r = RV.start_review_service(
+                        wt, port=int(prm.get('port') or 0) or None)
+                    self.send_json(200, {
+                        'ok': r.get('ok', False),
+                        'action': act,
+                        'port': r.get('port'),
+                        'url': r.get('reviewUrl') or '',
+                        'checks': r.get('checks') or {},
+                        'error': r.get('error', ''),
+                    })
+                    return
+
+                if act == 'stop':
+                    r = RV.stop_review_service(
+                        wt=wt, port=int(prm.get('port') or 0) or None)
+                    self.send_json(200, {'ok': r.get('ok', False),
+                                         'action': act, 'result': r})
+                    return
+
+                if act == 'purge':
+                    # 清理所有残缺实例（进程在跑但代码目录缺文件）
+                    from core.selfevo import prerestart as _PR
+                    orphans = _PR.scan_orphans()
+                    purged = []
+                    for o in orphans:
+                        root = o.get('root') or ''
+                        port = o.get('port') or ''
+                        if port == '8788':
+                            continue        # 绝不碰主实例
+                        # 杀进程
+                        try:
+                            subprocess = __import__('subprocess')
+                            subprocess.run(
+                                ['taskkill', '/F', '/T', '/PID',
+                                 o['pid']], capture_output=True,
+                                timeout=15)
+                        except Exception:
+                            pass
+                        purged.append(o)
+                    # 再清残留目录
+                    import glob as _glob
+                    for d0 in _glob.glob(
+                            os.path.join(os.path.dirname(
+                                os.path.dirname(_ROOT)),
+                                'glassbox-wt-*')):
+                        if os.path.isdir(d0) and \
+                                not os.path.exists(
+                                    os.path.join(d0, '.git')):
+                            _PR.purge_worktree(d0)
+                    log(f'清理残缺实例 {len(purged)} 个')
+                    self.send_json(200, {
+                        'ok': True, 'action': act,
+                        'count': len(purged),
+                        'purged': purged,
+                    })
+                    return
+
+                if act in ('approved', 'rejected', 'changes'):
+                    r = RV.mark_decision(wt, act,
+                                         prm.get('note') or '')
+                    self.send_json(200, dict(r, action=act))
+                    return
+
+                self.send_json(400, {'error': {
+                    'message': f'未知动作: {act}'}})
+                return
+
+            # GET：返回候选列表
+            self.send_json(200, RV.overview())
+        except Exception as e:
+            import traceback
+            log(f'selfevo 端点异常: {type(e).__name__}: {e}')
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}',
+                'trace': traceback.format_exc()[-800:]}})
+
+    # ── 运行时版本自证 ──
+    def handle_version(self):
+        """GET /admin/version —— 运行时版本自证。
+
+        这是自进化协议的硬要求：唯一能证明「真的换上了新版本」的证据。
+        重启前后对比 gitSha + startedAt，即可判断是否真换了版本。
+        """
+        try:
+            import subprocess
+
+            def _git(*a):
+                try:
+                    r = subprocess.run(
+                        ['git'] + list(a), cwd=_ROOT,
+                        capture_output=True, text=True, timeout=15,
+                        encoding='utf-8', errors='replace')
+                    return (r.stdout or '').strip() if r.returncode == 0 else ''
+                except Exception:
+                    return ''
+
+            sha = _git('rev-parse', 'HEAD')
+            branch = _git('rev-parse', '--abbrev-ref', 'HEAD')
+            dirty = bool(_git('status', '--porcelain'))
+            live_sha = _git('rev-parse', 'selfevo-live^{commit}')
+
+            # 进程启动时长（直接算，不依赖 psutil）
+            uptime = int(time.time() - _STARTED_AT)
+
+            self.send_json(200, {
+                'ok': True,
+                'gitSha': sha[:12],
+                'gitShaFull': sha,
+                'branch': branch,
+                'dirty': dirty,
+                'liveTagSha': live_sha[:12] if live_sha else '',
+                'pid': os.getpid(),
+                'startedAt': int(_STARTED_AT),
+                'uptimeSec': uptime,
+                'pythonVersion': sys.version.split()[0],
+                'buildDate': read_build_date(),
+            })
+        except Exception as e:
+            self.send_json(500, {'error': {
+                'message': f'{type(e).__name__}: {e}'}})
+
+    # ── 工具目录（可选环节）──
     def handle_tool_list(self):
         """返回可用工具 schema。
 
@@ -2140,8 +2582,25 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         cfg = CFG.load()
-        model_cfg = cfg['scoring']
-        if not model_cfg.get('url'):
+        model_cfg = dict(cfg['scoring'])
+        # ★ 把完整配置与 backend 塞进 model_cfg：
+        #   scoring.backend 配成 laya 时，rag/score.py 需要
+        #   governance.laya 的地址与密钥，还要知道走哪个后端。
+        #   原先这里只传 scoring 小节，导致 laya 配置永远不生效，
+        #   RAG 评分一直卡在 openai 路径上反复超时。
+        model_cfg['_fullCfg'] = cfg
+        _be = str(model_cfg.get('backend') or 'openai').lower()
+        model_cfg['backend'] = _be
+
+        # laya 后端不需要 scoring.url（它用 governance.laya.url）
+        if _be == 'laya':
+            _lay = (cfg.get('governance') or {}).get('laya') or {}
+            if not _lay.get('url'):
+                self.send_json(400, {'error': {
+                    'message': '评分后端设为 laya，但未配置 laya 地址，'
+                               '请先在「① 评分模型」填写 laya URL'}})
+                return
+        elif not model_cfg.get('url'):
             self.send_json(400, {'error': {
                 'message': '评分模型未配置，请先在「① 评分模型」设置 url'}})
             return

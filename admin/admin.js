@@ -6,10 +6,14 @@ async function loadToolset(){
     var r = await fetch('/admin/config');
     var d = await r.json();
     var g = (d.governance || d.config && d.config.governance) || {};
-    if($('ts_url'))   $('ts_url').value   = g.toolsetUrl || '';
-    if($('ts_sk'))    $('ts_sk').value    = g.toolsetSk || '';
-    if($('ts_cache')) $('ts_cache').value = g.toolsetCacheSec || 3600;
-    if(g.toolsetUrl) tsTest(true);
+    if($('ts_url'))      $('ts_url').value      = g.toolsetUrl || '';
+    if($('ts_name'))     $('ts_name').value     = g.toolsetName || '';
+    if($('ts_sk'))       $('ts_sk').value       = g.toolsetSk || '';
+    if($('ts_cache'))    $('ts_cache').value    = g.toolsetCacheSec || 3600;
+    if($('ts_fallback')) $('ts_fallback').value = g.toolsetFallbackUrl || '';
+    // 地址与名称都配了才自动测
+    if(g.toolsetUrl && g.toolsetName) tsTest(true);
+    else if(g.toolsetUrl) tsRenderState(false, '已配地址，但缺 toolset 名称');
     else tsRenderState(false, '未配置（不启用）');
   }catch(e){}
 }
@@ -26,15 +30,18 @@ async function tsTest(silent){
   var msg = $('ts_msg');
   var list = $('ts_list');
   var url = ($('ts_url').value || '').trim();
+  var name = ($('ts_name').value || '').trim();
   var sk = ($('ts_sk').value || '').trim();
   var cache = parseInt($('ts_cache').value || '3600', 10);
+  var fb = ($('ts_fallback') ? $('ts_fallback').value : '' || '').trim();
 
-  // 先存配置
+  // 先存配置（地址与名称都由用户填，组件不内置任何默认地址）
   try{
     await fetch('/admin/config', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({governance:{
-        toolsetUrl: url, toolsetSk: sk, toolsetCacheSec: cache,
+        toolsetUrl: url, toolsetName: name, toolsetSk: sk,
+        toolsetCacheSec: cache, toolsetFallbackUrl: fb,
         toolsetEnabled: true
       }})
     });
@@ -43,7 +50,16 @@ async function tsTest(silent){
   if(!url){
     tsRenderState(false, '未配置（不启用）');
     if(msg) msg.innerHTML = '<span style="color:var(--fg-dim)">'
-      + '留空即不启用，ChatUI 只用内置 7 个工具</span>';
+      + '未配置网关地址，使用客户端内置工具</span>';
+    if(list) list.innerHTML = '';
+    return;
+  }
+  if(!name){
+    tsRenderState(false, '缺 toolset 名称');
+    if(msg) msg.innerHTML = '<span style="color:var(--warn)">'
+      + '已填网关地址，但未填 toolset 名称。'
+      + '完整路径是 <code>' + escHtml(url) + '/toolset/&lt;名称&gt;/mcp</code>'
+      + '</span>';
     if(list) list.innerHTML = '';
     return;
   }
@@ -120,6 +136,81 @@ async function tsClear(){
   }catch(e){}
 }
 
+
+
+
+// ══════════ 探测可用模型 ══════════
+// 模型名绝不硬编码：从当前配置的网关 /v1/models 拉真实清单，
+// 用户从下拉里选。这样换网关、模型下线都不会导致静默失败。
+async function probeModels(role){
+  var idMap = {
+    working: {input:'w_model', list:'w_model_list', hint:'w_model_hint',
+              urlId:'w_url', skId:'w_sk'},
+    scoring: {input:'s_model', list:'s_model_list', hint:'s_model_hint',
+              urlId:'s_url', skId:'s_sk'}
+  };
+  var m = idMap[role];
+  if(!m) return;
+
+  var hint = $(m.hint);
+  var listEl = $(m.list);
+  if(hint) hint.innerHTML = '<span style="color:var(--warn)">\u63a2\u6d4b\u4e2d\u2026</span>';
+
+  // 用面板上当前填的 url/sk（可能还没保存），没有就让后端用已保存的
+  var url = ($(m.urlId) && $(m.urlId).value) ? $(m.urlId).value.trim() : '';
+  var sk = ($(m.skId) && $(m.skId).value) ? $(m.skId).value.trim() : '';
+
+  try{
+    var r = await fetch('/admin/models/probe', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({role: role, url: url, sk: sk})
+    });
+    var d = await r.json();
+
+    if(!d.ok){
+      if(hint) hint.innerHTML = '<span style="color:var(--err)">\u2717 '
+        + escHtml(d.error || '\u63a2\u6d4b\u5931\u8d25') + '</span>';
+      return;
+    }
+
+    var models = d.models || [];
+    if(!models.length){
+      if(hint) hint.innerHTML = '<span style="color:var(--warn)">'
+        + '\u7f51\u5173\u672a\u8fd4\u56de\u4efb\u4f55\u6a21\u578b</span>';
+      return;
+    }
+
+    // 填充 datalist
+    if(listEl){
+      listEl.innerHTML = models.map(function(x){
+        return '<option value="' + escHtml(x.id) + '">'
+             + escHtml(x.ownedBy || '') + '</option>';
+      }).join('');
+    }
+
+    // 提示
+    var cur = d.current || '';
+    var inList = d.currentAvailable;
+    var msg = '\u2713 \u7f51\u5173\u5171 ' + models.length + ' \u4e2a\u6a21\u578b\uff0c'
+            + '\u70b9\u8f93\u5165\u6846\u4ece\u4e0b\u62c9\u9009\u62e9';
+    if(cur && !inList){
+      msg += '<br><span style="color:var(--err)">\u26a0 '
+           + '\u5f53\u524d\u914d\u7f6e\u7684\u300c' + escHtml(cur)
+           + '\u300d\u4e0d\u5728\u7f51\u5173\u5217\u8868\u91cc\uff0c'
+           + '\u8bf7\u91cd\u65b0\u9009\u4e00\u4e2a</span>';
+    }
+    if(hint) hint.innerHTML = '<span style="color:var(--ok)">' + msg + '</span>';
+
+    // 首次探测且输入框为空 → 自动填第一个（省得用户再点）
+    var inp = $(m.input);
+    if(inp && !inp.value && models.length === 1){
+      inp.value = models[0].id;
+    }
+  }catch(e){
+    if(hint) hint.innerHTML = '<span style="color:var(--err)">\u2717 '
+      + escHtml(e.message) + '</span>';
+  }
+}
 
 
 // ══════════ 自我进化审查 ══════════

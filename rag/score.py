@@ -153,6 +153,94 @@ def score_batch(model_cfg, items, timeout=300, retries=2):
     return {}
 
 
+# ══════════ laya 后端：三档选择题 → 0-100 分 ══════════
+# RAG 记录评分原本只走 OpenAI 兼容端点（score_batch）。
+# 但 scoring.backend 允许配成 laua（本地 0.6B 决策模型，
+# 无需 API key、无网络延迟），配置成 laya 后 RAG 评分必须也能用，
+# 否则面板上「评分」按钮会卡在 openai 路径上反复超时。
+
+LAYA_LANES = ['高价值', '一般', '低价值']
+LAYA_MAP = {0: 90, 1: 50, 2: 10}
+
+LAYA_PROMPT = (
+    '记录内容：{text}\n\n'
+    '判断这条记录对「后续复用」的价值：\n'
+    '· 高价值 = 含可复用的结论、决策、方法或关键数据\n'
+    '· 一般   = 有一定信息量，但比较零散或可从别处得到\n'
+    '· 低价值 = 寒暄、重复、无信息量的过程性内容\n\n'
+    '这条记录属于哪一类？')
+
+
+def score_batch_laya(cfg, items, timeout=60):
+    """用 laya 给一批记录打分。
+
+    items: [{'id': 1, 'kind': 'user', 'text': '...'}]
+    返回 {id: (score, why)}
+
+    ★ 必须复用 llm/score_laya.py 的请求格式，不能自己拼：
+      · 端点不是 base，而是 base + '/v1/systemone'
+      · criteria 是 dict（选项名 → 说明），不是数组
+    自己拼会得到 ConnectionResetError（实测踩过）。
+
+    laya 是「选择题」模型：一次请求提交全部记录（每条一个 question），
+    这是它的最优用法，比逐条快得多。
+    """
+    import urllib.error
+    import urllib.request
+
+    lay = (cfg.get('governance') or {}).get('laya') or {}
+    url = lay.get('url') or ''
+    if not url:
+        raise ValueError('laya 未配置 url')
+
+    sk = lay.get('sk') or ''
+    to = int(lay.get('timeoutSec') or timeout or 60)
+
+    qs = {}
+    for it in items:
+        text = str(it.get('text') or '').replace('\n', ' ')[:600]
+        qs[f"r{it['id']}"] = {
+            'type': 'choice',
+            'instructions': LAYA_PROMPT.format(text=text),
+            'criteria': {
+                '高价值': '含可复用的结论、决策、方法或关键数据',
+                '一般': '有一定信息量，但比较零散',
+                '低价值': '寒暄、重复、无信息量的过程内容',
+            },
+        }
+
+    def _do(base):
+        req = urllib.request.Request(
+            base.rstrip('/') + '/v1/systemone',
+            data=json.dumps({'state': 'default', 'questions': qs},
+                            ensure_ascii=False).encode('utf-8'),
+            headers={'Content-Type': 'application/json',
+                     'Authorization': 'Bearer ' + (sk or '')},
+            method='POST')
+        with urllib.request.urlopen(req, timeout=to) as r:
+            return json.loads(r.read().decode('utf-8', 'replace'))
+
+    try:
+        d = _do(url)
+    except (urllib.error.URLError, urllib.error.HTTPError,
+            TimeoutError, OSError):
+        fb = lay.get('fallbackUrl') or ''
+        if not fb:
+            raise
+        d = _do(fb)
+
+    answers = d.get('answers') or {}
+    out = {}
+    for it in items:
+        a = answers.get(f"r{it['id']}") or {}
+        ch = a.get('choice')
+        idx = LAYA_LANES.index(ch) if ch in LAYA_LANES else 1
+        out[it['id']] = (LAYA_MAP.get(idx, 50),
+                         f'laya 判为「{ch or "一般"}」')
+    return out
+
+
+
 def score_records(conn, model_cfg, session_id=None, limit=0, batch=5,
                   concurrency=1, rescore=False, progress=None, dry=False,
                   timeout=300, retries=2):
@@ -196,7 +284,18 @@ def score_records(conn, model_cfg, session_id=None, limit=0, batch=5,
     results = {}
     failed = 0
 
+    # ── 后端分流 ──
+    # model_cfg 里若带 cfg（完整配置），且 scoring.backend == 'laya'，
+    # 走本地决策模型；否则走 OpenAI 兼容端点。
+    _full = None
+    _backend = 'openai'
+    if isinstance(model_cfg, dict):
+        _full = model_cfg.get('_fullCfg')
+        _backend = str((model_cfg.get('backend') or 'openai')).lower()
+
     def work(chunk):
+        if _backend == 'laya' and _full is not None:
+            return score_batch_laya(_full, chunk, timeout=timeout)
         return score_batch(model_cfg, chunk, timeout=timeout,
                            retries=retries)
 
