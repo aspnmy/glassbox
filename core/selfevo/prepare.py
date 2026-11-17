@@ -164,7 +164,7 @@ def _is_default_config(path):
     return True
 
 
-def ensure(wt, force_copy_db=False, progress=None):
+def ensure(wt, force_copy_db=False, progress=None, source_root=None):
     """确保副本有完整的运行环境。
 
     @param wt              worktree 路径
@@ -172,7 +172,12 @@ def ensure(wt, force_copy_db=False, progress=None):
     @param progress        进度回调 fn(dict)
     """
     wt = os.path.abspath(wt or '')
-    src_gb = _glassbox(_proj())
+    # ★ 源目录必须显式给，不能靠 GP.PROJECT_DIR：
+    #   从副本内部调用时 PROJECT_DIR 会解析成副本自身，
+    #   导致 wt == _proj() 成立、直接提前返回「这是主工作副本」。
+    #   调用方（在基线主副本里跑）应传 source_root=<主副本路径>。
+    src_root = os.path.abspath(source_root) if source_root else _proj()
+    src_gb = _glassbox(src_root)
     dst_gb = _glassbox(wt)
 
     def _p(step, ok, note, **kw):
@@ -193,8 +198,10 @@ def ensure(wt, force_copy_db=False, progress=None):
         'errors': [],
     }
 
-    if wt == _proj():
-        result['error'] = '这是主工作副本，无需准备'
+    if wt == src_root:
+        result['error'] = ('wt 与源目录相同（这是主工作副本），无需准备。'
+                           '若要把主副本的环境共享给 worktree，'
+                           '请显式传 source_root=<主副本路径>')
         return result
     if not os.path.isdir(wt):
         result['error'] = f'副本不存在: {wt}'
