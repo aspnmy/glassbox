@@ -206,6 +206,38 @@ GLASSBOX_ALIAS = f'aspnmy/glassbox-{BUILD_DATE}'
 # 全局写锁：整理与清理会大量写库，串行化避免 database is locked。
 # 宁可排队等待，也不要让用户看到 500。
 _DB_WRITE_LOCK = threading.Lock()
+# 锁持有者追踪：谁在用、什么时候开始的。
+# 之前锁被评分任务占用 67~120 秒时，用户点「清理」只会看到
+# 「另一个任务正在运行」，完全不知道是谁 —— 无法判断是卡死还是正常。
+_DB_LOCK_OWNER = {'who': '', 'since': 0.0}
+
+
+def _db_lock_acquire(who, timeout=60):
+    """获取写锁，并记录持有者。"""
+    got = _DB_WRITE_LOCK.acquire(timeout=timeout)
+    if got:
+        _DB_LOCK_OWNER['who'] = who
+        _DB_LOCK_OWNER['since'] = time.time()
+    return got
+
+
+def _db_lock_release():
+    """释放写锁，清空持有者。"""
+    try:
+        _DB_LOCK_OWNER['who'] = ''
+        _DB_LOCK_OWNER['since'] = 0.0
+        _DB_WRITE_LOCK.release()
+    except RuntimeError:
+        pass
+
+
+def _db_lock_status():
+    """当前锁状态（供面板显示「谁在占着」）。"""
+    locked = _DB_WRITE_LOCK.locked()
+    who = _DB_LOCK_OWNER.get('who') or ''
+    since = _DB_LOCK_OWNER.get('since') or 0.0
+    held = round(time.time() - since, 1) if (locked and since) else 0
+    return {'locked': locked, 'owner': who, 'heldSec': held}
 
 
 _STARTED_AT = time.time()
@@ -2618,10 +2650,13 @@ class Handler(BaseHTTPRequestHandler):
             rescore = True   # 预览时忽略已有评分
 
         # 评分会写库，与整理/清理串行
-        got = _DB_WRITE_LOCK.acquire(timeout=120)
+        got = _db_lock_acquire('评分', timeout=120)
         if not got:
+            st = _db_lock_status()
             self.send_json(503, {'error': {
-                'message': '另一个整理/清理/评分任务正在运行'}})
+                'message': (f"数据库正被「{st['owner'] or '其他任务'}」"
+                            f"占用 {st['heldSec']:.0f} 秒，请稍后重试"),
+                'lock': st}})
             return
 
         conn = RS.connect()
@@ -2670,7 +2705,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
             try:
-                _DB_WRITE_LOCK.release()
+                _db_lock_release()
             except RuntimeError:
                 pass
 
@@ -2705,10 +2740,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # 串行化写操作：拿不到锁就排队等（最多等 60 秒）
-        got = _DB_WRITE_LOCK.acquire(timeout=60)
+        got = _db_lock_acquire('整理', timeout=60)
         if not got:
+            st = _db_lock_status()
             self.send_json(503, {'error': {
-                'message': '另一个整理/清理任务正在运行，请稍后重试'}})
+                'message': (f"数据库正被「{st['owner'] or '其他任务'}」"
+                            f"占用 {st['heldSec']:.0f} 秒，请稍后重试"),
+                'lock': st}})
             return
 
         conn = RS.connect()
@@ -2833,7 +2871,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
             try:
-                _DB_WRITE_LOCK.release()
+                _db_lock_release()
             except RuntimeError:
                 pass
 
@@ -2862,10 +2900,13 @@ class Handler(BaseHTTPRequestHandler):
                 'message': f'无法加载整理模块: {e}'}})
             return
 
-        got = _DB_WRITE_LOCK.acquire(timeout=60)
+        got = _db_lock_acquire('清理', timeout=60)
         if not got:
+            st = _db_lock_status()
             self.send_json(503, {'error': {
-                'message': '另一个整理/清理任务正在运行，请稍后重试'}})
+                'message': (f"数据库正被「{st['owner'] or '其他任务'}」"
+                            f"占用 {st['heldSec']:.0f} 秒，请稍后重试"),
+                'lock': st}})
             return
 
         conn = RS.connect()
@@ -2937,7 +2978,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
             try:
-                _DB_WRITE_LOCK.release()
+                _db_lock_release()
             except RuntimeError:
                 pass
 
