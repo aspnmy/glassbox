@@ -1826,10 +1826,15 @@ class Handler(BaseHTTPRequestHandler):
             now = time.time()
             ck = '_toolset_cache'
             cached = getattr(self.__class__, ck, None)
-            if (cached and cached.get('ok')
-                    and (now - cached.get('at', 0)) < cache_sec):
-                self.send_json(200, dict(cached['data'], cached=True))
-                return
+            # 缓存结构是 {'at': ts, 'data': out}，
+            # ok 在 data 里，不在外层 —— 判断时必须取 data['ok']。
+            # （之前写 cached.get('ok') 永远为 None，缓存等于没生效）
+            if cached and isinstance(cached, dict):
+                _data = cached.get('data') or {}
+                if (_data.get('ok')
+                        and (now - cached.get('at', 0)) < cache_sec):
+                    self.send_json(200, dict(_data, cached=True))
+                    return
 
             b = base.rstrip('/')
             if not name:
