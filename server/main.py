@@ -1850,15 +1850,30 @@ class Handler(BaseHTTPRequestHandler):
                 'Accept': 'application/json, text/event-stream',
             }
 
+            # MCP 是有状态的：initialize 响应头返回 mcp-session-id，
+            # 后续 tools/list 必须回传该头，否则服务端视为新会话、
+            # 返回 tools 为空数组（不报错，极难查 —— 实测踩过）。
+            _mcp_session = {'id': ''}
+
             def _mcp(method, params, req_id):
-                """发一次 JSON-RPC 请求，解析 SSE 或裸 JSON。"""
+                """发一次 JSON-RPC 请求，解析 SSE 或裸 JSON。
+
+                维护 mcp-session-id：initialize 后记住，后续请求带上。
+                """
                 body = json.dumps({
                     'jsonrpc': '2.0', 'id': req_id,
                     'method': method, 'params': params or {},
                 }).encode('utf-8')
+                h = dict(headers)
+                if _mcp_session['id']:
+                    h['mcp-session-id'] = _mcp_session['id']
                 rq = urllib.request.Request(url, data=body, method='POST',
-                                            headers=headers)
+                                            headers=h)
                 with urllib.request.urlopen(rq, timeout=40) as rr:
+                    sid = (rr.headers.get('mcp-session-id')
+                           or rr.headers.get('Mcp-Session-Id') or '')
+                    if sid:
+                        _mcp_session['id'] = sid
                     raw = rr.read().decode('utf-8', 'replace')
                 for line in raw.splitlines():
                     if line.startswith('data: '):
@@ -1884,6 +1899,25 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError(str(ini['error'])[:200])
 
                 info = (ini.get('result') or {}).get('serverInfo') or {}
+
+                # ★ MCP 规范要求 initialize 之后必须发 notifications/initialized，
+                #   否则服务端视为「会话未就绪」，tools/list 返回空数组。
+                #   实测：不发这条通知 → tools=0；发了 → tools=3。
+                #   它没有 id，是通知（notification），不是请求。
+                try:
+                    _nb = json.dumps({
+                        'jsonrpc': '2.0',
+                        'method': 'notifications/initialized',
+                    }).encode('utf-8')
+                    _nh = dict(headers)
+                    if _mcp_session['id']:
+                        _nh['mcp-session-id'] = _mcp_session['id']
+                    _nrq = urllib.request.Request(
+                        url, data=_nb, method='POST', headers=_nh)
+                    with urllib.request.urlopen(_nrq, timeout=20):
+                        pass
+                except Exception:
+                    pass        # 通知失败不阻断，继续试 tools/list
 
                 lst = _mcp('tools/list', {}, 2)
                 if 'error' in lst:
