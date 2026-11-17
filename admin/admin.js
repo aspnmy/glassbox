@@ -1508,20 +1508,37 @@ function switchTab(name){
   if(name === 'permissions') setTimeout(loadPermissions, 60);
   if(name === 'toolset') setTimeout(loadToolset, 60);
   if(name === 'selfevo') setTimeout(seLoad, 60);
-  document.querySelectorAll('.tab-btn').forEach(b => {
+  if(name === 'cost') setTimeout(loadCost, 60);
+  if(name === 'rag'){ setTimeout(function(){ loadRag(0); loadRagTopics(); }, 60); }
+
+  // ★ 侧边栏用的是 .side-item（不是 .tab-btn）。
+  //   之前这里只切 .tab-btn，导致侧边栏高亮永远停在 HTML 里
+  //   硬编码的 active（设置），点别的菜单也不变。
+  document.querySelectorAll('.side-item[data-tab]').forEach(function(b){
     b.classList.toggle('active', b.dataset.tab === name);
   });
-  document.querySelectorAll('.tab-pane').forEach(p => {
+  // 兼容旧式顶部分页（如果存在）
+  document.querySelectorAll('.tab-btn').forEach(function(b){
+    b.classList.toggle('active', b.dataset.tab === name);
+  });
+
+  document.querySelectorAll('.tab-pane').forEach(function(p){
     p.classList.remove('active');
   });
-  const pane = $('pane' + name.charAt(0).toUpperCase() + name.slice(1));
+  var pane = $('pane' + name.charAt(0).toUpperCase() + name.slice(1));
   if(pane) pane.classList.add('active');
 
-  // 切到成本页时刷新数据
-  if(name === 'cost') loadCost();
-  // 切到 RAG 页时加载记录与整理结果
-  if(name === 'rag'){ loadRag(0); loadRagTopics(); }
   try{ localStorage.setItem('glassbox-tab', name); }catch(e){}
+}
+
+// 恢复上次浏览的页签（刷新后不高亮错位）
+function restoreTab(){
+  var last = '';
+  try{ last = localStorage.getItem('glassbox-tab') || ''; }catch(e){}
+  if(!last) return;
+  // 只恢复到确实存在的页签
+  var pane = $('pane' + last.charAt(0).toUpperCase() + last.slice(1));
+  if(pane) switchTab(last);
 }
 
 // ── 成本对比 ──
@@ -3195,4 +3212,19 @@ document.addEventListener('DOMContentLoaded', function(){
       }
     });
   }
+
+  // 侧边栏高亮必须与当前显示的页一致。
+  // HTML 里默认给「设置」写死了 class="active"，
+  // 若用户上次停在别处或刷新时状态不一致，就会出现
+  // 「内容是这个页、高亮在设置」的错位。
+  // 所以启动时统一按当前 active 的 pane 反向同步一次。
+  var activePane = document.querySelector('.tab-pane.active');
+  var cur = activePane ? activePane.id.replace(/^pane/, '').toLowerCase() : '';
+  if(cur){
+    document.querySelectorAll('.side-item[data-tab]').forEach(function(b){
+      b.classList.toggle('active', b.dataset.tab === cur);
+    });
+  }
+  // 再按上次浏览恢复（若与默认不同）
+  try{ restoreTab(); }catch(e){}
 });
