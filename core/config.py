@@ -79,7 +79,11 @@ DEFAULTS = {
         # 实测 Qwen3-Reranker-0.6B 区分度 8.0 分，
         # 远优于 bge-reranker-base（0.3 分）。
         'local': {
-            'model': 'qwen3-rk-1pass.onnx',
+            # int4 量化：859MB（fp32 是 2383MB）。
+            # 实测 6GB 内存下 fp32 峰值 2914MB / int4 峰值 1505MB，
+            # 且 int4 区分度更高（GAP +6.21 vs +4.76）、更快
+            # （1467ms vs 2400ms）。所以默认用 int4。
+            'model': 'qwen3-rk-int4.onnx',
             'tokenizer': 'qwen3-reranker-0.6b-raw/tokenizer.json',
             'task': 'Given a query, retrieve relevant passages that '
                     'answer the query',

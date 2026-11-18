@@ -62,7 +62,10 @@ VM_PID = '/workspace/.glassbox/_vm_scorer.pid'
 VM_LOG = '/workspace/.glassbox/_vm_scorer.log'
 
 # 模型相对 .glassbox/models 的路径（默认 Qwen3-Reranker）
-DEFAULT_MODEL = 'qwen3-rk-1pass.onnx'
+# int4 量化版：859MB，峰值内存 1505MB，延迟 1467ms/次。
+# 对比 fp32（2383MB / 2914MB / 2400ms）：体积减 64%、内存减 48%、
+# 速度 +39%，且区分度更高（GAP +6.21 vs +4.76，精确主题条件下）。
+DEFAULT_MODEL = 'qwen3-rk-int4.onnx'
 DEFAULT_TOKENIZER = 'qwen3-reranker-0.6b-raw/tokenizer.json'
 
 # Qwen3-Reranker 的 yes/no token id（词表固定值）
@@ -658,12 +661,13 @@ def score_with_self_query(cfg, items, prefix_len=40, timeout=None):
     return best
 
 
-def logit_to_score(v, lo=-12.0, hi=2.0):
+def logit_to_score(v, lo=-13.0, hi=0.0):
     """logit 差 → 0-100 分。
 
-    实测范围：CHAT -10.67 / BAD -7.33 / MID -7.89 / GOOD +0.67。
-    映射 [-12, 2] 线性到 [0, 100]：
-      CHAT → 12 ；BAD → 33 ；MID → 29 ；GOOD → 89
+    int4 实测范围（精确主题条件下）：
+      CHAT -12.95 / BAD -9.24 / MID -7.58 / GOOD -1.37
+    映射 [-13, 0] 线性到 [0, 100]：
+      CHAT → 0 ；BAD → 29 ；MID → 42 ；GOOD → 90
     """
     x = max(lo, min(hi, float(v)))
     return int(round((x - lo) / (hi - lo) * 100))
