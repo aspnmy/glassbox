@@ -44,6 +44,12 @@ _*.py
 # 杂项
 *.jpg
 *.png
+# ↑ 上面两条会连面板图标一起忽略掉，导致 worktree 副本里
+#   admin/static/*.png 缺失，面板打开但所有图标 404。
+#   面板静态资源必须入库，所以下面显式放行（git 的否定规则后写生效）。
+!admin/static/*.png
+!admin/static/*.jpg
+!admin/static/*.ico
 
 # 虚拟机（大文件，不入库）
 .glassbox/vm/disk.qcow2
@@ -58,3 +64,12 @@ _msg.txt
 # smolvm 运行时（1103MB 二进制 + 42MB rootfs，按需下载）
 # 整个目录不入库；部署方式见 docs/VM-MODE-PLAN.md
 smolvm/
+
+# 测试产物
+notes/*.md
+reports/selfevo-*.json
+reports/prerestart-*.json
+reports/restart-*.log
+reports/review-ready.json
+reports/prerestart-*.log
+reports/restart-*.log

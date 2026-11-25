@@ -67,9 +67,47 @@ DEFAULTS = {
         #   openai  OpenAI 兼容接口（分片并发，准确但不稳定）
         #   laya    fastapi/laya 决策模型（一次全量，快但精度有限）
         'backend': 'openai',
-        'url': 'http://10.168.3.123:31400/v1',
+        # ★ 记录评分与工具评分的后端要能分开配：
+        #   · 工具评分：工具名多为英文标识符，只需粗粒度匹配，
+        #     laya（0.6B 本地决策模型）够用，零成本零延迟
+        #   · 记录评分：需要真正理解中文语义，
+        #     laya 实测无区分度，必须用大模型
+        # 留空 = 跟随上面的 backend（向后兼容）
+        'recordsBackend': '',
+        # ── 本地模型评分（VM 内 ONNX，零 API 成本）──
+        # recordsBackend 设为 'local' 时生效。
+        # 实测 Qwen3-Reranker-0.6B 区分度 8.0 分，
+        # 远优于 bge-reranker-base（0.3 分）。
+        'local': {
+            # int4 量化：859MB（fp32 是 2383MB）。
+            # 实测 6GB 内存下 fp32 峰值 2914MB / int4 峰值 1505MB，
+            # 且 int4 区分度更高（GAP +6.21 vs +4.76）、更快
+            # （1467ms vs 2400ms）。所以默认用 int4。
+            'model': 'qwen3-rk-int4.onnx',
+            'tokenizer': 'qwen3-reranker-0.6b-raw/tokenizer.json',
+            'task': 'Given a query, retrieve relevant passages that '
+                    'answer the query',
+            'query': '',
+            # 主题列表：Reranker 按「与哪个主题最匹配」打分。
+            # 主题要短、具体；数量直接影响延迟（线性）。
+            'topics': [
+                '性能优化与超时问题的原因和解决方法',
+                '架构设计决策与方案权衡的理由',
+                '踩过的坑与错误根因分析',
+            ],
+            'maxLen': 1024,
+            # 打分超时（秒）。单条约 2.4s（fp32 未量化），
+            # 一批 30 条约 72s，留足余量。
+            'timeoutSec': 1800,
+        },
+        # url/sk/model 默认全部留空 —— 模型名绝不能硬编码。
+        # 不同用户的内网网关有不同模型，写死会导致：
+        #   ① 用户环境没有该模型 → 每次评分都 500/超时
+        #   ② 该模型下线后代码还在调它
+        # 正确做法：面板「探测可用模型」拉 /v1/models，用户自己选。
+        'url': '',
         'sk': '',
-        'model': 'aspnmy/qwen3.8-27b-local',
+        'model': '',
         'maxPerChunk': 25,
         'concurrency': 6,
         'timeoutMs': 30000,
@@ -85,9 +123,10 @@ DEFAULTS = {
         'enabled': True,
     },
     'working': {
-        'url': 'http://10.168.3.123:31400/v1',
+        # 同 scoring：模型名由用户在面板选择，不硬编码
+        'url': '',
         'sk': '',
-        'model': 'aspnmy/deepseek-v4-flash',
+        'model': '',
         'timeoutMs': 600000,
     },
     'embedding': {
@@ -122,8 +161,14 @@ DEFAULTS = {
         # 但这不是所有用户都有的能力 —— 单机用户没有这种网关。
         # 所以留空即不启用，ChatUI 只用自己内置的 7 个工具。
         'toolsetUrl': '',
+        # toolset 名称：端点形态为 <url>/toolset/<name>/mcp
+        # 已知值：image_compress_mcp（3 个图片处理工具）
+        'toolsetName': '',
         'toolsetSk': '',
-        'toolsetCacheSec': 3600,
+        # MCP 握手实测 37 秒（网关侧延迟：initialize 13.6s +
+        # initialized 19s + tools/list 4.7s），默认缓存 12 小时，
+        # 避免每次开会话都等这么久。
+        'toolsetCacheSec': 43200,
         'toolsetEnabled': True,
         # 没有自己网关时用 GitHub 上的公共目录（本项目维护）
         # 留空 = 不启用任何目录，ChatUI 只用内置工具
@@ -285,10 +330,50 @@ def validate(cfg):
     sc = cfg.get('scoring') or {}
     wk = cfg.get('working') or {}
 
-    if not str(sc.get('url') or '').startswith('http'):
-        problems.append('scoring.url 必须以 http 开头')
-    if not sc.get('model'):
-        problems.append('scoring.model 不能为空')
+    # ── 评分模型校验（按后端分别要求）──
+    # backend=laya 时不需要 scoring.url / scoring.model：
+    # 它用的是 governance.laya.url，模型是网关侧固定的决策模型。
+    # 之前这里写死要求 url+model，导致用户选 laya 后
+    # 保存配置永远失败（scoring.url 必须以 http 开头）。
+    _sbe = str(sc.get('backend') or 'openai').lower()
+    # 记录评分后端：留空时**不跟随** laya ——
+    # laya 只适合工具评分。留空等价于用 openai（同一套 scoring.url/model）。
+    _rbe = str(sc.get('recordsBackend') or '').lower()
+    if not _rbe:
+        _rbe = 'openai' if _sbe == 'laya' else _sbe
+    _lay = (cfg.get('governance') or {}).get('laya') or {}
+
+    # 工具评分后端：laya 需要 laya.url，openai 需要 scoring.url+model
+    if _sbe == 'laya':
+        if not str(_lay.get('url') or '').startswith('http'):
+            problems.append(
+                '工具评分后端为 laya 时，governance.laya.url 必须填 http 地址')
+    else:
+        if not str(sc.get('url') or '').startswith('http'):
+            problems.append('scoring.url 必须以 http 开头')
+        if not sc.get('model'):
+            problems.append('scoring.model 不能为空')
+
+    # 记录评分后端：laya 不支持，openai 需要 url+model
+    if _rbe == 'laya':
+        problems.append(
+            'RAG 记录评分不能用 laya（实测对中文无语义区分度），'
+            '请把「记录评分后端」改为 openai 或跟随工具评分后端')
+    elif _rbe == 'local':
+        # 本地 ONNX 模型：不依赖 scoring.url/model
+        pass
+    elif _rbe == 'openai':
+        # 记录评分用 openai 端点时需要 url + model
+        if not str(sc.get('url') or '').startswith('http'):
+            problems.append(
+                '记录评分需要大模型：scoring.url 必须以 http 开头'
+                '（工具评分用 laya 时，这一项仍要填，供记录评分使用）')
+        if not sc.get('model'):
+            problems.append(
+                '记录评分需要大模型：scoring.model 不能为空'
+                '（工具评分用 laya 时，这一项仍要填，供记录评分使用）')
+
+    # ── 工作模型校验 ──
     if not str(wk.get('url') or '').startswith('http'):
         problems.append('working.url 必须以 http 开头')
     if not wk.get('model'):

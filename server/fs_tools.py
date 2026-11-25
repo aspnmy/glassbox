@@ -897,14 +897,40 @@ def is_fs_tool(name):
 
 
 def run(name, args):
-    """执行工具。返回 dict。"""
+    """执行工具。返回 dict。
+
+    返回值里的 path 一律回显「调用方传入的原始路径」，
+    实际解析后的绝对路径放在 resolvedPath。
+
+    为什么：模型请求 fs_write('notes/a.md')，若返回
+    '/workspace/notes/a.md'（VM 内绝对路径），模型会认为路径变了、
+    可能没写成功，于是反复探查同一件事，永远写不下去。
+    """
     h = HANDLERS.get(name)
     if not h:
         return _err(f'未知工具: {name}')
+    a = args if isinstance(args, dict) else {}
+
+    # 记住调用方传入的原始路径
+    orig_path = a.get('path')
+    orig_base = a.get('base')
+
     try:
-        return h(args if isinstance(args, dict) else {})
+        res = h(a)
     except Exception as e:
         return _err(f'{type(e).__name__}: {e}')
+
+    # 路径回显修正
+    if isinstance(res, dict) and res.get('ok'):
+        rp = res.get('path')
+        if orig_path and rp and rp != orig_path:
+            res['resolvedPath'] = rp
+            res['path'] = orig_path
+        rb = res.get('base')
+        if orig_base and rb and rb != orig_base:
+            res['resolvedBase'] = rb
+            res['base'] = orig_base
+    return res
 
 
 if __name__ == '__main__':
