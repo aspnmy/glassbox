@@ -1,0 +1,31 @@
+services:
+  vs-onnx:
+    image: local/vs-onnx:dev
+    container_name: vs-onnx-123
+    restart: unless-stopped
+    ports:
+      - "18088:8000"
+    volumes:
+      # ONNX 模型只读挂载，不入镜像
+      - /git-data/m3/models/qwen3-embedding-0.6b-onnx/master:/models:ro
+      # SQLite 持久化
+      - /media/aspnmy/agents/docker/pod_path/vs-onnx-123/data:/data
+    environment:
+      MODEL_DIR: /models
+      VS_DB: /data/vs.db
+      MODEL_TAG: qwen3-embedding-0.6b
+      CONFIG_SELF_URL: http://10.168.3.123:18088
+      CHUNK_SIZE: "800"
+      CHUNK_OVERLAP: "120"
+      # 接入密钥从 .env 注入，不写进编排文件
+      VS_API_KEY: ${VS_API_KEY}
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request,sys;sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3).status==200 else 1)
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3

@@ -1,0 +1,7 @@
+# 静态锁定版本, 禁止浮动/latest
+onnxruntime==1.22.0
+tokenizers==0.22.2
+numpy==2.3.4
+fastapi==0.121.2
+uvicorn==0.38.0
+python-multipart==0.0.20
