@@ -144,38 +144,63 @@ def _whpx_available():
 
 
 def detect():
-    """探测当前环境能力，供面板显示与模式决策。"""
-    vm_dir = os.path.join(GP.data_dir(), 'vm')
-    disk = os.path.join(vm_dir, 'disk.qcow2')
-    qemu_dir = os.path.join(GP.PROJECT_DIR, '.glassbox', 'vm', 'qemu')
+    """探测当前环境能力，供面板显示与模式决策。
 
-    pids = _vm_pids()
-    ssh_ok = _port_open(VM_SSH_PORT)
-    jup_ok = _port_open(VM_JUPYTER_PORT)
-    embed_ok = _port_open(VM_EMBED_PORT)
-
-    whpx_ok, whpx_note = _whpx_available()
-
-    return {
-        'vmDeployed': os.path.exists(os.path.join(
-            qemu_dir, 'qemu-system-x86_64.exe')),
-        'vmDiskExists': os.path.exists(disk),
-        'vmDiskSizeGB': round(os.path.getsize(disk) / 1073741824, 2)
-        if os.path.exists(disk) else 0,
-        'whpx': whpx_ok,
-        'whpxNote': whpx_note,
-        'vmPids': pids,
-        'vmRunning': bool(pids),
-        'sshReady': ssh_ok,
-        'jupyterReady': jup_ok,
-        'vmEmbedReady': embed_ok,
-        'ports': {
-            'ssh': VM_SSH_PORT,
-            'jupyter': VM_JUPYTER_PORT,
-            'embed': VM_EMBED_PORT,
-        },
+    检测对象是 smolvm（当前实现），不是 QEMU 时代的 disk.qcow2。
+    """
+    out = {
+        'vmDeployed': False,
+        'vmDiskExists': False,
+        'vmDiskSizeGB': 0.0,
+        'whpx': False,
+        'whpxNote': '',
+        'vmPids': [],
+        'vmRunning': False,
+        'sshReady': False,
+        'jupyterReady': False,
+        'vmEmbedReady': False,
+        'ports': {'ssh': VM_SSH_PORT, 'jupyter': VM_JUPYTER_PORT,
+                  'embed': VM_EMBED_PORT},
         'host': sys.platform,
+        'backend': 'smolvm',
     }
+
+    # smolvm 是否部署 + 状态
+    try:
+        from core import smolvm as SM
+        out['vmDeployed'] = bool(SM.available())
+        out['vmDiskExists'] = os.path.exists(SM.image_tar())
+        if out['vmDiskExists']:
+            out['vmDiskSizeGB'] = round(
+                os.path.getsize(SM.image_tar()) / 1073741824, 2)
+        # is_running() 是可靠的结构化判断；
+        # status() 只返回原始文本，从中提取状态词
+        out['vmRunning'] = bool(SM.is_running())
+        st = SM.status()
+        raw = str(st.get('raw') or '')
+        for word in ('running', 'stopped', 'created', 'unreachable'):
+            if f': {word}' in raw:
+                out['vmState'] = word
+                break
+        import re as _re
+        m2 = _re.search(r'\(PID: (\d+)\)', raw)
+        out['vmPid'] = m2.group(1) if m2 else ''
+        out['machineName'] = SM.DEFAULT_NAME
+    except Exception as e:
+        out['smolvmError'] = f'{type(e).__name__}: {e}'
+
+    # Jupyter 端口
+    try:
+        out['jupyterReady'] = _port_open(VM_JUPYTER_PORT)
+    except Exception:
+        pass
+
+    # 硬件虚拟化能力
+    whpx_ok, whpx_note = _whpx_available()
+    out['whpx'] = whpx_ok
+    out['whpxNote'] = whpx_note
+
+    return out
 
 
 def recommend(cap=None):

@@ -270,9 +270,10 @@ def stop_jupyter():
 def describe_all():
     """面板用：VM 模式完整状态。"""
     ok, why = SM.available()
-    rootfs = SM.rootfs_dir()
-    has_rootfs = os.path.isdir(rootfs) and \
-        os.path.exists(os.path.join(rootfs, 'usr'))
+    # 镜像已从「解压目录」改为「docker-save tar」（Windows 无法解含冒号路径）
+    tar = SM.image_tar()
+    has_rootfs = os.path.exists(tar) and os.path.getsize(tar) > 1048576
+    rootfs = tar
     m = SM.find(SM.DEFAULT_NAME)
     running = SM.is_running(SM.DEFAULT_NAME)
 

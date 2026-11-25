@@ -153,6 +153,48 @@ def score_batch(model_cfg, items, timeout=300, retries=2):
     return {}
 
 
+# ══════════ 关于 laya 能否做 RAG 记录评分 ══════════
+#
+# 结论：不能。实测数据（2026-11-17，laya multilingual 0.6B）
+#
+#   ① 问主观评价「信息密度三档」
+#        含完整技术结论的记录  高=0.015 一般=0.163 低=0.822
+#        单字「嗯」的记录      高=0.019 一般=0.286 低=0.694
+#      → 无区分度，且都判「低价值」
+#
+#   ② 问客观事实「是否包含具体数字」
+#        内容含 "1GB / 33 秒 / 10 秒" 的记录 → 判 no（错误）
+#        单字「嗯」                       → 判 no
+#      → 连纯客观问题都判错
+#
+#   ③ 唯一可靠的是「是否含技术术语」
+#        好记录 yes=0.666 / 废话 no=0.679
+#
+#   原因：laya 把中文误判为 latin script（detection.script=latin,
+#   is_english=true），走了英文路由；且 output_tokens 恒为 0。
+#
+# 因此：laya 只用于**工具评分**（工具名与描述多为英文标识符，
+# 且只需粗粒度三档匹配，实测 exec 得 90 / weather_query 得 10，可用）。
+# RAG 记录评分必须用大模型 —— 它需要真正的语义理解。
+#
+# 若 scoring.backend = laya，RAG 评分会返回明确错误而不是给出
+# 错误的分数（错分比不评更糟：会把有价值的记录标成低价值，
+# 后续清理时误删）。
+
+
+def score_batch_laya(cfg, items, timeout=90):
+    """laya 无法胜任 RAG 记录评分，明确报错而不是给错分。
+
+    见上方实测数据。错误信息指引用户改用大模型。
+    """
+    raise ValueError(
+        'laya 不适合给 RAG 记录评分：实测对中文语义无区分度'
+        '（把完整技术结论和单字「嗯」都判为低价值），'
+        '且连「是否含数值」这类客观问题也判错。'
+        '请在「① 评分模型」把 RAG 评分改为大模型（如 27B），'
+        '或使用独立配置：工具评分用 laya，记录评分用大模型。')
+
+
 def score_records(conn, model_cfg, session_id=None, limit=0, batch=5,
                   concurrency=1, rescore=False, progress=None, dry=False,
                   timeout=300, retries=2):
@@ -196,7 +238,43 @@ def score_records(conn, model_cfg, session_id=None, limit=0, batch=5,
     results = {}
     failed = 0
 
+    # ── 后端分流 ──
+    # 记录评分看 recordsBackend（不回退到 backend）：
+    #   工具评分可以用 laya（轻量够用），
+    #   记录评分必须用大模型（laya 对中文无语义区分度）。
+    _full = None
+    _rbe = 'openai'
+    if isinstance(model_cfg, dict):
+        _full = model_cfg.get('_fullCfg')
+        _rbe = str(model_cfg.get('recordsBackend')
+                   or model_cfg.get('backend') or 'openai').lower()
+
     def work(chunk):
+        if _rbe == 'laya':
+            # 明确拒绝，不给错分（错分会在后续清理时误删好记录）
+            raise ValueError(
+                'RAG 记录评分不能用 laya（实测对中文无语义区分度）。'
+                '请把「评分模型 → 记录评分后端」改为 local 或 openai。')
+
+        if _rbe == 'local':
+            # 本地 ONNX 模型（VM 内，零 API 成本）
+            # ⚠ 注意语义：Qwen3-Reranker 是检索相关度模型，
+            #   这里用「主题筛选」方式打分 —— 与主题匹配的得高分。
+            #   它不是质量评估模型，详见 rag/score_local.py 顶部说明。
+            from rag import score_local as SL
+            if _full is None:
+                raise ValueError('local 后端需要完整配置')
+            scored = SL.score_by_topics(_full, chunk)
+            out = {}
+            for it in chunk:
+                v = scored.get(it['id'])
+                if v is None:
+                    continue
+                raw, why = v
+                # logit 差 → 0-100（区间由实测确定）
+                out[it['id']] = (SL.logit_to_score(raw), why)
+            return out
+
         return score_batch(model_cfg, chunk, timeout=timeout,
                            retries=retries)
 

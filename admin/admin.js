@@ -6,10 +6,14 @@ async function loadToolset(){
     var r = await fetch('/admin/config');
     var d = await r.json();
     var g = (d.governance || d.config && d.config.governance) || {};
-    if($('ts_url'))   $('ts_url').value   = g.toolsetUrl || '';
-    if($('ts_sk'))    $('ts_sk').value    = g.toolsetSk || '';
-    if($('ts_cache')) $('ts_cache').value = g.toolsetCacheSec || 3600;
-    if(g.toolsetUrl) tsTest(true);
+    if($('ts_url'))      $('ts_url').value      = g.toolsetUrl || '';
+    if($('ts_name'))     $('ts_name').value     = g.toolsetName || '';
+    if($('ts_sk'))       $('ts_sk').value       = g.toolsetSk || '';
+    if($('ts_cache'))    $('ts_cache').value    = g.toolsetCacheSec || 3600;
+    if($('ts_fallback')) $('ts_fallback').value = g.toolsetFallbackUrl || '';
+    // 地址与名称都配了才自动测
+    if(g.toolsetUrl && g.toolsetName) tsTest(true);
+    else if(g.toolsetUrl) tsRenderState(false, '已配地址，但缺 toolset 名称');
     else tsRenderState(false, '未配置（不启用）');
   }catch(e){}
 }
@@ -26,15 +30,18 @@ async function tsTest(silent){
   var msg = $('ts_msg');
   var list = $('ts_list');
   var url = ($('ts_url').value || '').trim();
+  var name = ($('ts_name').value || '').trim();
   var sk = ($('ts_sk').value || '').trim();
   var cache = parseInt($('ts_cache').value || '3600', 10);
+  var fb = ($('ts_fallback') ? $('ts_fallback').value : '' || '').trim();
 
-  // 先存配置
+  // 先存配置（地址与名称都由用户填，组件不内置任何默认地址）
   try{
     await fetch('/admin/config', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({governance:{
-        toolsetUrl: url, toolsetSk: sk, toolsetCacheSec: cache,
+        toolsetUrl: url, toolsetName: name, toolsetSk: sk,
+        toolsetCacheSec: cache, toolsetFallbackUrl: fb,
         toolsetEnabled: true
       }})
     });
@@ -43,7 +50,16 @@ async function tsTest(silent){
   if(!url){
     tsRenderState(false, '未配置（不启用）');
     if(msg) msg.innerHTML = '<span style="color:var(--fg-dim)">'
-      + '留空即不启用，ChatUI 只用内置 7 个工具</span>';
+      + '未配置网关地址，使用客户端内置工具</span>';
+    if(list) list.innerHTML = '';
+    return;
+  }
+  if(!name){
+    tsRenderState(false, '缺 toolset 名称');
+    if(msg) msg.innerHTML = '<span style="color:var(--warn)">'
+      + '已填网关地址，但未填 toolset 名称。'
+      + '完整路径是 <code>' + escHtml(url) + '/toolset/&lt;名称&gt;/mcp</code>'
+      + '</span>';
     if(list) list.innerHTML = '';
     return;
   }
@@ -118,6 +134,489 @@ async function tsClear(){
       + '\u5185\u4e0d\u4f1a\u91cd\u590d\u8bf7\u6c42\uff09</span>';
     tsTest(true);
   }catch(e){}
+}
+
+
+
+
+
+// ══════════ 本地模型（VM 内 ONNX 评分）══════════
+// 为什么要有这个：用户明确要求「不用工作模型评分，成本太高；
+// 用本地小模型」。模型在 VM 内跑，零 API 成本、不联网。
+
+async function localModelProbe(){
+  var msg = $('s_lm_msg');
+  var st = $('s_lm_state');
+  if(msg) msg.innerHTML = '<span style="color:var(--warn)">\u68c0\u6d4b\u4e2d\u2026</span>';
+  try{
+    var d = await (await fetch('/admin/scoring/local/status')).json();
+    var ok = d.vmRunning && d.modelExists;
+    var txt = '';
+    if(!d.vmRunning) txt = '\u2717 VM \u672a\u8fd0\u884c';
+    else if(!d.modelExists) txt = '\u2717 \u6a21\u578b\u6587\u4ef6\u4e0d\u5b58\u5728';
+    else if(d.workerAlive) txt = '\u2713 \u5c31\u7eea\uff08PID ' + d.pid + '\uff09';
+    else txt = '\u26a0 \u6a21\u578b\u5df2\u5728\uff0c\u670d\u52a1\u672a\u542f\u52a8';
+    if(st){
+      st.innerHTML = txt;
+      st.style.color = ok ? 'var(--ok)' : 'var(--err)';
+    }
+    if(msg){
+      msg.innerHTML = '<span style="color:var(--fg-mute)">\u6a21\u578b: '
+        + escHtml(d.model || '-') + '</span>';
+    }
+  }catch(e){
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 ' + escHtml(e.message) + '</span>';
+  }
+}
+
+async function localModelStart(){
+  var msg = $('s_lm_msg');
+  if(msg) msg.innerHTML = '<span style="color:var(--warn)">\u52a0\u8f7d\u6a21\u578b\u4e2d\uff08\u7ea6 40 \u79d2\uff09\u2026</span>';
+  try{
+    var d = await (await fetch('/admin/scoring/local/start', {method:'POST'})).json();
+    if(d.ok){
+      if(msg) msg.innerHTML = '<span style="color:var(--ok)">\u2713 '
+        + escHtml(d.note || '\u5df2\u5c31\u7eea') + '</span>';
+    }else{
+      if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 '
+        + escHtml(d.note || d.error || '\u542f\u52a8\u5931\u8d25') + '</span>';
+    }
+  }catch(e){
+    if(msg) msg.innerHTML = '<span style="color:var(--err)">\u2717 ' + escHtml(e.message) + '</span>';
+  }
+  localModelProbe();
+}
+
+
+// ══════════ 探测可用模型 ══════════
+// 模型名绝不硬编码：从当前配置的网关 /v1/models 拉真实清单，
+// 用户从下拉里选。这样换网关、模型下线都不会导致静默失败。
+async function probeModels(role){
+  var idMap = {
+    working: {input:'w_model', list:'w_model_list', hint:'w_model_hint',
+              urlId:'w_url', skId:'w_sk'},
+    scoring: {input:'s_model', list:'s_model_list', hint:'s_model_hint',
+              urlId:'s_url', skId:'s_sk'}
+  };
+  var m = idMap[role];
+  if(!m) return;
+
+  var hint = $(m.hint);
+  var listEl = $(m.list);
+  if(hint) hint.innerHTML = '<span style="color:var(--warn)">\u63a2\u6d4b\u4e2d\u2026</span>';
+
+  // 用面板上当前填的 url/sk（可能还没保存），没有就让后端用已保存的
+  var url = ($(m.urlId) && $(m.urlId).value) ? $(m.urlId).value.trim() : '';
+  var sk = ($(m.skId) && $(m.skId).value) ? $(m.skId).value.trim() : '';
+
+  try{
+    var r = await fetch('/admin/models/probe', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({role: role, url: url, sk: sk})
+    });
+    var d = await r.json();
+
+    if(!d.ok){
+      if(hint) hint.innerHTML = '<span style="color:var(--err)">\u2717 '
+        + escHtml(d.error || '\u63a2\u6d4b\u5931\u8d25') + '</span>';
+      return;
+    }
+
+    var models = d.models || [];
+    if(!models.length){
+      if(hint) hint.innerHTML = '<span style="color:var(--warn)">'
+        + '\u7f51\u5173\u672a\u8fd4\u56de\u4efb\u4f55\u6a21\u578b</span>';
+      return;
+    }
+
+    // 填充 datalist
+    if(listEl){
+      listEl.innerHTML = models.map(function(x){
+        return '<option value="' + escHtml(x.id) + '">'
+             + escHtml(x.ownedBy || '') + '</option>';
+      }).join('');
+    }
+
+    // 提示
+    var cur = d.current || '';
+    var inList = d.currentAvailable;
+    var msg = '\u2713 \u7f51\u5173\u5171 ' + models.length + ' \u4e2a\u6a21\u578b\uff0c'
+            + '\u70b9\u8f93\u5165\u6846\u4ece\u4e0b\u62c9\u9009\u62e9';
+    if(cur && !inList){
+      msg += '<br><span style="color:var(--err)">\u26a0 '
+           + '\u5f53\u524d\u914d\u7f6e\u7684\u300c' + escHtml(cur)
+           + '\u300d\u4e0d\u5728\u7f51\u5173\u5217\u8868\u91cc\uff0c'
+           + '\u8bf7\u91cd\u65b0\u9009\u4e00\u4e2a</span>';
+    }
+    if(hint) hint.innerHTML = '<span style="color:var(--ok)">' + msg + '</span>';
+
+    // 首次探测且输入框为空 → 自动填第一个（省得用户再点）
+    var inp = $(m.input);
+    if(inp && !inp.value && models.length === 1){
+      inp.value = models[0].id;
+    }
+  }catch(e){
+    if(hint) hint.innerHTML = '<span style="color:var(--err)">\u2717 '
+      + escHtml(e.message) + '</span>';
+  }
+}
+
+
+// ══════════ 自我进化审查 ══════════
+// 目标读者是「人」：不出现 gitSha / worktree / prerestart 等术语，
+// 全部翻译成「跑的是新代码吗」「副本能访问吗」「六类测试过没过」。
+
+var SE = {data: null, busy: false};
+
+async function seLoad(){
+  var box = $('seList');
+  var ov = $('seOverview');
+  if(!box) return;
+  box.innerHTML = '<div style="color:var(--fg-dim);font-size:12px">'
+    + '\u6b63\u5728\u52a0\u8f7d\u2026</div>';
+
+  try{
+    var r = await fetch('/admin/selfevo');
+    var d = await r.json();
+    SE.data = d;
+    if(!d.ok){
+      box.innerHTML = '<div style="color:var(--err);font-size:12px">\u2717 '
+        + escHtml((d.error||{}).message || '\u52a0\u8f7d\u5931\u8d25') + '</div>';
+      return;
+    }
+    seRenderOverview(d);
+    seRenderOrphans(d);
+    seRenderList(d);
+    // 侧边栏计数：待审数量
+    var cnt = $('seCnt');
+    if(cnt){
+      var n = d.readyCount || 0;
+      cnt.textContent = n;
+      cnt.style.display = n > 0 ? 'inline-block' : 'none';
+    }
+  }catch(e){
+    box.innerHTML = '<div style="color:var(--err);font-size:12px">\u2717 '
+      + escHtml(e.message) + '</div>';
+  }
+}
+
+function seRenderOrphans(d){
+  var box = $('seOverview');
+  if(!box) return;
+  var orphans = d.orphans || [];
+  if(!orphans.length) return;
+
+  var h = '<div style="margin-top:10px;padding:10px 12px;border-radius:6px;'
+    + 'background:var(--err)18;border-left:3px solid var(--err)">'
+    + '<div style="font-size:12px;font-weight:600;color:var(--err)">'
+    + '\u26a0 \u53d1\u73b0 ' + orphans.length
+    + ' \u4e2a\u6b8b\u7f3a\u7684\u526f\u672c\u5b9e\u4f8b</div>'
+    + '<div style="font-size:11px;color:var(--fg-mute);margin:6px 0">'
+    + '\u8fd9\u4e9b\u8fdb\u7a0b\u8fd8\u5728\u8fd0\u884c\uff0c'
+    + '\u4f46\u5b83\u4eec\u7684\u4ee3\u7801\u76ee\u5f55\u5df2\u6b8b\u7f3a\uff0c'
+    + '\u4f1a\u5bfc\u81f4\u9762\u677f\u6253\u5f00\u4f46\u6837\u5f0f\u811a\u672c\u5168 404\u3002</div>';
+
+  orphans.forEach(function(o){
+    h += '<div style="font-size:11px;margin:4px 0 4px 8px;color:var(--fg-dim)">'
+      + '\u7aef\u53e3 ' + (o.port || '?') + ' \u00b7 PID ' + o.pid
+      + ' \u00b7 ' + (o.issues || []).join('\u3001') + '</div>';
+  });
+
+  h += '<div style="margin-top:8px">'
+    + '<button type="button" class="env-btn" style="padding:4px 12px;'
+    + 'font-size:11px" onclick="sePurgeOrphans()">'
+    + '\u6e05\u7406\u5168\u90e8\u6b8b\u7f3a\u5b9e\u4f8b</button></div>';
+  h += '</div>';
+
+  box.insertAdjacentHTML('beforeend', h);
+}
+
+async function sePurgeOrphans(){
+  if(!confirm('\u786e\u5b9a\u8981\u6e05\u7406\u6240\u6709\u6b8b\u7f3a\u7684\u526f\u672c\u5b9e\u4f8b\u5417\uff1f'
+              + '\n\u8fd9\u4e9a\u4e0d\u4f1a\u5f71\u54cd\u4e3b\u670d\u52a1\u3002')) return;
+  var d = await seAction({action:'purge'});
+  if(d && d.ok){
+    alert('\u5df2\u6e05\u7406 ' + (d.count || 0) + ' \u4e2a');
+  }else{
+    alert('\u6e05\u7406\u5931\u8d25\uff1a' + ((d && d.error) || '\u672a\u77e5'));
+  }
+  seLoad();
+}
+
+function seRenderOverview(d){
+  var ov = $('seOverview');
+  if(!ov) return;
+  var ready = d.readyCount || 0;
+  var waiting = d.waitingCount || 0;
+
+  var color = ready > 0 ? 'var(--ok)' : (waiting > 0 ? 'var(--warn)' : 'var(--fg-dim)');
+  var head = ready > 0
+    ? ready + ' \u4e2a\u53d8\u66f4\u7b49\u4f60\u5ba1\u67e5'
+    : (waiting > 0 ? waiting + ' \u4e2a\u53d8\u66f4\u8fd8\u5728\u9a8c\u8bc1\u4e2d'
+                   : '\u76ee\u524d\u6ca1\u6709\u5f85\u5ba1\u53d8\u66f4');
+
+  var html = '<div style="padding:12px 14px;border-radius:6px;'
+    + 'background:var(--panel-2);border-left:3px solid ' + color + '">'
+    + '<div style="font-size:13px;font-weight:600;color:' + color + '">'
+    + escHtml(head) + '</div>'
+    + '<div style="font-size:11px;color:var(--fg-dim);margin-top:6px">'
+    + '\u4e3b\u670d\u52a1\u59cb\u7ec8\u5728\u8fd0\u884c\uff0c\u53ef\u968f\u65f6\u5bf9\u6bd4\uff1a'
+    + '<a href="' + d.mainUrl + '" target="_blank" style="color:var(--accent)">'
+    + '\u6253\u5f00\u4e3b\u670d\u52a1\u9762\u677f</a>'
+    + '</div></div>';
+
+  ov.innerHTML = html;
+}
+
+function seRenderList(d){
+  var box = $('seList');
+  if(!box) return;
+  var cands = d.candidates || [];
+  if(!cands.length){
+    box.innerHTML = '<div style="padding:24px;text-align:center;'
+      + 'color:var(--fg-dim);font-size:12px">'
+      + 'AI \u8fd8\u6ca1\u6709\u63d0\u4ea4\u4efb\u4f55\u53d8\u66f4\u3002'
+      + '<br>\u5f53\u5b83\u6539\u4e86\u4ee3\u7801\u5e76\u901a\u8fc7\u9a8c\u8bc1\uff0c'
+      + '\u4f1a\u51fa\u73b0\u5728\u8fd9\u91cc\u3002</div>';
+    return;
+  }
+
+  var html = '';
+  cands.forEach(function(c, i){
+    html += seRenderCard(c, i);
+  });
+  box.innerHTML = html;
+}
+
+function seRenderCard(c, i){
+  var rf = c.readyForReview || {};
+  var ready = rf.ready;
+  var decision = (c.state || {}).decision || '';
+
+  var stripColor = ready ? 'var(--ok)'
+    : (rf.blockers && rf.blockers.length ? 'var(--warn)' : 'var(--fg-dim)');
+
+  var h = '<div style="margin-bottom:14px;border:1px solid var(--border);'
+    + 'border-radius:6px;overflow:hidden">';
+
+  // ── 标题栏 ──
+  h += '<div style="padding:12px 14px;background:var(--panel-2);'
+    + 'border-left:3px solid ' + stripColor + '">'
+    + '<div style="display:flex;justify-content:space-between;'
+    + 'align-items:flex-start;gap:12px">'
+    + '<div style="flex:1">'
+    + '<div style="font-size:14px;font-weight:600">'
+    + escHtml(c.title || c.branch) + '</div>'
+    + '<div style="font-size:11px;color:var(--fg-dim);margin-top:4px">'
+    + escHtml(c.diffSummary || '') + '</div>'
+    + '</div>'
+    + '<div style="text-align:right;white-space:nowrap">';
+
+  if(decision === 'approved'){
+    h += '<span style="font-size:11px;color:var(--ok)">\u2713 \u4f60\u5df2\u6279\u51c6</span>';
+  }else if(decision === 'rejected'){
+    h += '<span style="font-size:11px;color:var(--err)">\u2717 \u4f60\u5df2\u9a73\u56de</span>';
+  }else if(decision === 'changes'){
+    h += '<span style="font-size:11px;color:var(--warn)">\u21ba \u5df2\u8981\u6c42\u4fee\u6539</span>';
+  }else if(ready){
+    h += '<span style="font-size:11px;color:var(--ok)">\u2713 \u53ef\u4ee5\u5ba1\u4e86</span>';
+  }else{
+    h += '<span style="font-size:11px;color:var(--warn)">\u23f3 \u9a8c\u8bc1\u4e2d</span>';
+  }
+  h += '</div></div></div>';
+
+  // ── 正文 ──
+  h += '<div style="padding:12px 14px">';
+
+  // 1. 六类测试
+  var t = (c.reports || {}).tests;
+  h += '<div style="margin-bottom:12px">'
+    + '<div style="font-size:12px;font-weight:600;margin-bottom:6px">'
+    + '\u5b83\u6539\u5b8c\u540e\u81ea\u5df1\u6d4b\u4e86\u4ec0\u4e48</div>';
+  if(!t){
+    h += '<div style="font-size:11px;color:var(--fg-dim)">'
+      + '\u8fd8\u6ca1\u6d4b</div>';
+  }else{
+    (t.results || []).forEach(function(r){
+      var mark = r.skipped ? '\u2014'
+        : (r.ok ? '<span style="color:var(--ok)">\u2713</span>'
+                : '<span style="color:var(--err)">\u2717</span>');
+      var note = r.skipped ? ' <span style="color:var(--fg-dim)">'
+        + '\uff08\u672c\u9879\u65e0\u9700\uff09</span>'
+        : (r.error ? ' <span style="color:var(--err)">'
+            + escHtml(String(r.error).slice(0, 60)) + '</span>' : '');
+      h += '<div style="font-size:11px;margin:2px 0 2px 8px">'
+        + mark + ' ' + escHtml(r.label) + note + '</div>';
+    });
+  }
+  h += '</div>';
+
+  // 2. 副本启动验证
+  var p = (c.reports || {}).prerestart;
+  h += '<div style="margin-bottom:12px">'
+    + '<div style="font-size:12px;font-weight:600;margin-bottom:6px">'
+    + '\u65b0\u4ee3\u7801\u80fd\u4e0d\u80fd\u771f\u8dd1\u8d77\u6765</div>';
+  if(!p){
+    h += '<div style="font-size:11px;color:var(--fg-dim)">'
+      + '\u8fd8\u6ca1\u9a8c\u8bc1</div>';
+  }else{
+    (p.checks || []).forEach(function(ch){
+      var mark = ch.ok ? '<span style="color:var(--ok)">\u2713</span>'
+                       : '<span style="color:var(--err)">\u2717</span>';
+      h += '<div style="font-size:11px;margin:2px 0 2px 8px">'
+        + mark + ' ' + escHtml(ch.label);
+      if(ch.note){
+        h += ' <span style="color:var(--fg-dim)">'
+          + escHtml(ch.note) + '</span>';
+      }
+      h += '</div>';
+    });
+  }
+  h += '</div>';
+
+  // 3. 阻断项与提醒
+  if((rf.blockers || []).length){
+    h += '<div style="margin-bottom:10px;padding:8px 10px;border-radius:4px;'
+      + 'background:var(--warn)18;border-left:2px solid var(--warn)">';
+    rf.blockers.forEach(function(b){
+      h += '<div style="font-size:11px;color:var(--warn)">'
+        + '\u2717 ' + escHtml(b) + '</div>';
+    });
+    h += '</div>';
+  }
+  if((rf.warnings || []).length){
+    h += '<div style="margin-bottom:10px;padding:8px 10px;border-radius:4px;'
+      + 'background:var(--border-soft)">';
+    rf.warnings.forEach(function(w){
+      h += '<div style="font-size:11px;color:var(--fg-mute)">'
+        + '\u26a0 ' + escHtml(w) + '</div>';
+    });
+    h += '</div>';
+  }
+
+  // 4. 副本服务访问入口
+  var inst = c.instance;
+  var alive = inst && inst.alive;
+  var port = inst ? inst.port : (p ? p.port : null);
+
+  h += '<div style="margin-bottom:10px;padding:10px;border-radius:4px;'
+    + 'background:var(--panel-2)">'
+    + '<div style="font-size:11px;color:var(--fg-mute);margin-bottom:6px">'
+    + '\u4f60\u53ef\u4ee5\u81ea\u5df1\u4e0a\u624b\u8bd5\u4e00\u8bd5</div>';
+
+  if(alive && inst){
+    h += '<div style="font-size:11px;margin-bottom:8px">'
+      + '<span style="color:var(--ok)">\u25cf</span> '
+      + '\u65b0\u7248\u672c\u6b63\u5728\u8fd0\u884c\uff1a'
+      + '<a href="' + inst.reviewUrl + '" target="_blank" '
+      + 'style="color:var(--accent)">'
+      + '\u6253\u5f00\u65b0\u7248\u9762\u677f</a>'
+      + '<span style="color:var(--fg-dim)">\uff08\u7aef\u53e3 '
+      + inst.port + '\uff09</span></div>'
+      + '<div style="font-size:11px;margin-bottom:8px">'
+      + '<span style="color:var(--fg-dim)">\u25cf</span> '
+      + '\u65e7\u7248\u672c\u4e5f\u5728\uff0c\u53ef\u5bf9\u6bd4\uff1a'
+      + '<a href="' + (inst.mainUrl || '') + '" target="_blank" '
+      + 'style="color:var(--accent)">\u6253\u5f00\u65e7\u7248\u9762\u677f</a>'
+      + '<span style="color:var(--fg-dim)">\uff08\u7aef\u53e3 '
+      + (inst.mainPort || d.mainPort) + '\uff09</span></div>';
+  }else{
+    h += '<div style="font-size:11px;color:var(--fg-dim);margin-bottom:8px">'
+      + '\u526f\u672c\u670d\u52a1\u672a\u8fd0\u884c\u3002'
+      + '\u70b9\u4e0b\u9762\u6309\u94ae\u542f\u52a8\u540e\u53ef\u4e0a\u624b\u6d4b\u8bd5\u3002</div>';
+  }
+
+  // 按钮行
+  h += '<div style="display:flex;gap:8px;flex-wrap:wrap">';
+  if(!alive){
+    h += '<button type="button" class="env-btn" style="padding:4px 12px;'
+      + 'font-size:11px" onclick="seStart(\'' + seJsEsc(c.path) + '\')">'
+      + '\u542f\u52a8\u65b0\u7248\u672c\u4f9b\u6211\u6d4b\u8bd5</button>';
+  }else{
+    h += '<button type="button" class="env-btn" style="padding:4px 12px;'
+      + 'font-size:11px;background:#21262d" '
+      + 'onclick="seStop(\'' + seJsEsc(c.path) + '\')">'
+      + '\u505c\u6389\u65b0\u7248\u672c</button>';
+  }
+  h += '</div></div>';
+
+  // 5. 审查决定
+  h += '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;'
+    + 'padding-top:10px;border-top:1px solid var(--border)">'
+    + '<span style="font-size:11px;color:var(--fg-mute)">'
+    + '\u770b\u5b8c\u4e86\uff0c\u4f60\u7684\u7ed3\u8bba\uff1a</span>'
+    + '<button type="button" class="env-btn" style="padding:4px 14px;'
+    + 'font-size:11px" onclick="seDecide(\'' + seJsEsc(c.path)
+    + '\',\'approved\')">\u540c\u610f\u5408\u5e76</button>'
+    + '<button type="button" class="env-btn" style="padding:4px 12px;'
+    + 'font-size:11px;background:#21262d" onclick="seDecide(\''
+    + seJsEsc(c.path) + '\',\'changes\')">\u8981\u6c42\u4fee\u6539</button>'
+    + '<button type="button" class="env-btn" style="padding:4px 12px;'
+    + 'font-size:11px;background:#21262d" onclick="seDecide(\''
+    + seJsEsc(c.path) + '\',\'rejected\')">\u9a73\u56de</button>'
+    + '</div>';
+
+  h += '<div style="font-size:10px;color:var(--fg-dim);margin-top:8px">'
+    + '\u6ce8\uff1a\u8fd9\u91cc\u53ea\u8bb0\u5f55\u4f60\u7684\u610f\u89c1\uff0c'
+    + '\u4e0d\u4f1a\u81ea\u52a8\u5408\u5e76\u4ee3\u7801\u3002'
+    + '\u5408\u5e76\u9700\u5728\u4ed3\u5e93\u91cc\u624b\u52a8\u6267\u884c\u3002'
+    + '</div>';
+
+  h += '</div></div>';
+  return h;
+}
+
+function seJsEsc(s){
+  return String(s || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
+async function seAction(body){
+  if(SE.busy) return null;
+  SE.busy = true;
+  try{
+    var r = await fetch('/admin/selfevo/action', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    return await r.json();
+  }catch(e){
+    return {ok:false, error:e.message};
+  }finally{
+    SE.busy = false;
+  }
+}
+
+async function seStart(wt){
+  var box = $('seList');
+  if(box) box.innerHTML = '<div style="padding:20px;text-align:center;'
+    + 'color:var(--warn);font-size:12px">'
+    + '\u6b63\u5728\u542f\u52a8\u65b0\u7248\u672c\u2026'
+    + '\u9700\u8981\u7b49 60 \u79d2\u786e\u8ba4\u5b83\u4e0d\u4f1a\u5d29\uff0c'
+    + '\u8bf7\u7a0d\u7b49</div>';
+  var d = await seAction({action:'start', worktree: wt});
+  if(!d || !d.ok){
+    alert('\u542f\u52a8\u5931\u8d25\uff1a' + ((d && d.error) || '\u672a\u77e5\u9519\u8bef'));
+  }
+  seLoad();
+}
+
+async function seStop(wt){
+  await seAction({action:'stop', worktree: wt});
+  seLoad();
+}
+
+async function seDecide(wt, decision){
+  var label = {approved:'\u540c\u610f\u5408\u5e76',
+               changes:'\u8981\u6c42\u4fee\u6539',
+               rejected:'\u9a73\u56de'}[decision] || decision;
+  var note = prompt('\u8bf7\u5199\u4e00\u53e5\u7406\u7531\uff08\u53ef\u7559\u7a7a\uff09\uff1a'
+                    + '\u4f60\u9009\u4e86\u300c' + label + '\u300d');
+  if(note === null) return;
+  var d = await seAction({action:decision, worktree: wt, note:note});
+  if(!d || !d.ok){
+    alert('\u8bb0\u5f55\u5931\u8d25\uff1a' + ((d && d.error) || '\u672a\u77e5\u9519\u8bef'));
+  }
+  seLoad();
 }
 
 
@@ -1056,21 +1555,40 @@ function switchTab(name){
   if(name === 'runtime') setTimeout(loadRuntime, 60);
   if(name === 'chat') setTimeout(chatLoad, 60);
   if(name === 'permissions') setTimeout(loadPermissions, 60);
-  if(name === 'toolset') setTimeout(loadToolset, 60);
-  document.querySelectorAll('.tab-btn').forEach(b => {
+  // 工具目录配置在「设置」页内（不是独立页）
+  if(name === 'settings') setTimeout(loadToolset, 80);
+  if(name === 'selfevo') setTimeout(seLoad, 60);
+  if(name === 'cost') setTimeout(loadCost, 60);
+  if(name === 'rag'){ setTimeout(function(){ loadRag(0); loadRagTopics(); }, 60); }
+
+  // ★ 侧边栏用的是 .side-item（不是 .tab-btn）。
+  //   之前这里只切 .tab-btn，导致侧边栏高亮永远停在 HTML 里
+  //   硬编码的 active（设置），点别的菜单也不变。
+  document.querySelectorAll('.side-item[data-tab]').forEach(function(b){
     b.classList.toggle('active', b.dataset.tab === name);
   });
-  document.querySelectorAll('.tab-pane').forEach(p => {
+  // 兼容旧式顶部分页（如果存在）
+  document.querySelectorAll('.tab-btn').forEach(function(b){
+    b.classList.toggle('active', b.dataset.tab === name);
+  });
+
+  document.querySelectorAll('.tab-pane').forEach(function(p){
     p.classList.remove('active');
   });
-  const pane = $('pane' + name.charAt(0).toUpperCase() + name.slice(1));
+  var pane = $('pane' + name.charAt(0).toUpperCase() + name.slice(1));
   if(pane) pane.classList.add('active');
 
-  // 切到成本页时刷新数据
-  if(name === 'cost') loadCost();
-  // 切到 RAG 页时加载记录与整理结果
-  if(name === 'rag'){ loadRag(0); loadRagTopics(); }
   try{ localStorage.setItem('glassbox-tab', name); }catch(e){}
+}
+
+// 恢复上次浏览的页签（刷新后不高亮错位）
+function restoreTab(){
+  var last = '';
+  try{ last = localStorage.getItem('glassbox-tab') || ''; }catch(e){}
+  if(!last) return;
+  // 只恢复到确实存在的页签
+  var pane = $('pane' + last.charAt(0).toUpperCase() + last.slice(1));
+  if(pane) switchTab(last);
 }
 
 // ── 成本对比 ──
@@ -1550,11 +2068,23 @@ async function envAction(action){
 
 function toggleScoringBackend(){
   var be = ($('s_backend') || {}).value || 'openai';
+  var rbeRaw = ($('s_rbackend') || {}).value || '';
+  // 记录评分后端留空时：工具用 laya 则记录默认走 openai（laya 不适合记录）
+  var rbe = rbeRaw || (be === 'laya' ? 'openai' : be);
   var oBox = $('scoringOpenAIBox');
   var lBox = $('scoringLayaBox');
   var tip = $('s_backendTip');
-  if(oBox) oBox.style.display = (be === 'openai') ? 'block' : 'none';
+
+  // ★ OpenAI 那组输入框（url/sk/model）必须满足两个后端中任一需要它：
+  //   工具评分用 openai，或记录评分用 openai（含留空推导出的 openai）。
+  //   否则用户选 laya 后这组被隐藏，记录评分就没法填大模型了。
+  var needOpenAI = (be === 'openai') || (rbe === 'openai');
+  if(oBox) oBox.style.display = needOpenAI ? 'block' : 'none';
   if(lBox) lBox.style.display = (be === 'laya') ? 'block' : 'none';
+  // 本地模型区块：记录评分选 local 时显示
+  var lmBox = $('scoringLocalBox');
+  if(lmBox) lmBox.style.display = (rbe === 'local') ? 'block' : 'none';
+  if(rbe === 'local') setTimeout(localModelProbe, 200);
 
   // 两个后端的阈值各自独立，切换时不做覆盖：
   //   面板填的 laya=30 会一直保持，切回 openai 仍用它自己的 80
@@ -1947,6 +2477,7 @@ async function load(){
   // 评分后端
   const sc0 = c.scoring || {};
   if($('s_backend')) $('s_backend').value = sc0.backend || 'openai';
+  if($('s_rbackend')) $('s_rbackend').value = sc0.recordsBackend || '';
   // 阈值按后端分别填入
   var tbb = sc0.thresholdByBackend || {};
   var be0 = sc0.backend || 'openai';
@@ -2040,6 +2571,7 @@ async function save(){
       var tL = num(vL, 30);
       return {
         backend: be,
+        recordsBackend: ($('s_rbackend')||{}).value || '',
         threshold: (be === 'laya') ? tL : tO,
         thresholdByBackend: {openai: tO, laya: tL},
         url: ($('s_url')||{}).value || '',
@@ -2744,4 +3276,19 @@ document.addEventListener('DOMContentLoaded', function(){
       }
     });
   }
+
+  // 侧边栏高亮必须与当前显示的页一致。
+  // HTML 里默认给「设置」写死了 class="active"，
+  // 若用户上次停在别处或刷新时状态不一致，就会出现
+  // 「内容是这个页、高亮在设置」的错位。
+  // 所以启动时统一按当前 active 的 pane 反向同步一次。
+  var activePane = document.querySelector('.tab-pane.active');
+  var cur = activePane ? activePane.id.replace(/^pane/, '').toLowerCase() : '';
+  if(cur){
+    document.querySelectorAll('.side-item[data-tab]').forEach(function(b){
+      b.classList.toggle('active', b.dataset.tab === cur);
+    });
+  }
+  // 再按上次浏览恢复（若与默认不同）
+  try{ restoreTab(); }catch(e){}
 });
