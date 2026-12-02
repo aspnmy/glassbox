@@ -73,3 +73,8 @@ reports/restart-*.log
 reports/review-ready.json
 reports/prerestart-*.log
 reports/restart-*.log
+
+# 临时传输文件（不该入库）
+_b64.txt
+_win.json
+_payload*.json
