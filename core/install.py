@@ -50,6 +50,7 @@ import argparse
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -91,10 +92,33 @@ MODEL_FILES = [
     ('onnx/model_quantized.onnx', 'onnx/model_quantized.onnx'),
 ]
 
-# 默认下载源（HuggingFace 镜像结构）
+# ── 下载源 ───────────────────────────────────────────────
+#
+# 两种源，统一由 download_model 自动识别：
+#
+#   ① 官方源（HuggingFace 风格目录，base/<file>）
+#      https://huggingface.co/onnx-community/Qwen3-Embedding-0.6B-ONNX/resolve/main
+#      ⚠ 客户环境通常访问不到 HF —— 仅开发态可用
+#
+#   ② 自建源（GitHub 仓库目录，glassbox-lib）
+#      https://github.com/aspnmy/glassbox-lib/raw/main/models/qwen3-embedding
+#      ⚠ 需支持 GitHub raw / media 直链（LFS 文件自动走 media 端点）
+#
+# 默认指向自建源：客户环境访问不到 HF，开发态两者都通，
+# 故统一以自建源为默认，官方源地址保留在 docstring 与 README 供核对。
+HF_MODEL_URL = ('https://huggingface.co/onnx-community/'
+                'Qwen3-Embedding-0.6B-ONNX/resolve/main')
+
+GH_MODEL_URL = ('https://github.com/aspnmy/glassbox-lib/raw/main/'
+                'models/qwen3-embedding')
+
 DEFAULT_MODEL_URL = os.environ.get(
     'GLASSBOX_MODEL_URL',
-    'https://huggingface.co/onnx-community/Qwen3-Embedding-0.6B-ONNX/resolve/main')
+    os.environ.get('GLASSBOX_MODEL_SOURCE') or GH_MODEL_URL)
+
+# 下载源可切换：设置 GLASSBOX_MODEL_URL 覆盖，或用 admin 界面输入框
+# 例：GLASSBOX_MODEL_URL=https://huggingface.co/.../resolve/main
+
 
 
 # ── 状态读写 ─────────────────────────────────────────────
@@ -259,29 +283,216 @@ def _download_one(url, dst, label, progress=None):
         return False, str(e)[:200]
 
 
+def _is_lfs_pointer(path):
+    """判断本地文件是否是 LFS 指针（134 字节左右，含 version https://git-lfs）。"""
+    try:
+        if os.path.getsize(path) > 1024:
+            return False
+        with io.open(path, 'r', encoding='utf-8', errors='ignore') as fh:
+            return 'version https://git-lfs' in fh.read(200)
+    except OSError:
+        return False
+
+
+def _gh_media_url(url):
+    """把 GitHub raw 直链转成 media 直链（普通大文件用；LFS 对象该端点不生效）。"""
+    m = re.match(
+        r'^https?://github\.com/([^/]+)/([^/]+)/raw/([^/]+)/(.+)$', url)
+    if not m:
+        return None
+    o, r, ref, path = m.groups()
+    return f'https://media.githubusercontent.com/media/{o}/{r}/{ref}/{path}'
+
+
+def _gh_lfs_download(url, dst, progress=None):
+    """从 GitHub 仓库按 LFS 协议下载单文件。
+
+    为什么需要这个：GitHub 对 LFS 管理的文件，
+    raw / media 端点都拿不到真实内容（raw 返回 134 字节指针，
+    media 对 LFS 对象返回 404）。必须走 LFS batch API。
+
+    流程：
+      ① 先 GET raw 拿到指针，解析 oid 与 size
+      ② POST <repo>.git/info/lfs/objects/batch 换真实下载地址
+      ③ 从该地址下载（HTTP 200 + 正确 Content-Length）
+
+    匿名可用 —— 公开仓库的 LFS 对象无需认证。
+    """
+    m = re.match(
+        r'^https?://github\.com/([^/]+)/([^/]+)/raw/([^/]+)/(.+)$', url)
+    if not m:
+        return False, '不是 GitHub raw 链接，无法走 LFS 协议'
+    owner, repo, ref, path = m.groups()
+
+    # ① 读指针
+    ptr_url = f'https://raw.githubusercontent.com/{owner}/{repo}/{ref}/{path}'
+    try:
+        req = urllib.request.Request(ptr_url, headers={'User-Agent': 'glassbox'})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            ptr = r.read(2048).decode('utf-8', errors='ignore')
+    except Exception as e:  # noqa: BLE001
+        return False, f'读指针失败: {str(e)[:120]}'
+
+    if 'version https://git-lfs' not in ptr:
+        return False, '该文件不是 LFS 指针'
+
+    oid = size = None
+    for line in ptr.splitlines():
+        if line.startswith('oid sha256:'):
+            oid = line.split(':', 1)[1].strip()
+        elif line.startswith('size '):
+            try:
+                size = int(line.split()[1])
+            except (IndexError, ValueError):
+                pass
+    if not oid:
+        return False, '指针里没有 oid'
+
+    # ② batch 换下载地址
+    batch = (f'https://github.com/{owner}/{repo}.git/info/lfs/objects/batch')
+    payload = json.dumps({
+        'operation': 'download',
+        'transfers': ['basic'],
+        'objects': [{'oid': oid, 'size': size or 1}],
+    }).encode('utf-8')
+    try:
+        req = urllib.request.Request(
+            batch, data=payload,
+            headers={'Accept': 'application/vnd.git-lfs+json',
+                     'Content-Type': 'application/vnd.git-lfs+json',
+                     'User-Agent': 'glassbox'})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            res = json.loads(r.read().decode('utf-8', errors='replace'))
+    except Exception as e:  # noqa: BLE001
+        return False, f'LFS batch 失败: {str(e)[:120]}'
+
+    objs = res.get('objects') or []
+    if not objs:
+        return False, 'LFS batch 无返回对象'
+    obj = objs[0]
+    if obj.get('error'):
+        return False, f"LFS 服务端: {obj['error'].get('message', '未知')}"
+    href = ((obj.get('actions') or {}).get('download') or {}).get('href')
+    if not href:
+        return False, 'LFS batch 未给出下载地址'
+
+    # ③ 下载
+    os.makedirs(os.path.dirname(dst) or '.', exist_ok=True)
+    tmp = dst + '.part'
+    try:
+        req = urllib.request.Request(href, headers={'User-Agent': 'glassbox'})
+        with urllib.request.urlopen(req, timeout=300) as r, io.open(tmp, 'wb') as fh:
+            total = r.headers.get('Content-Length')
+            total = int(total) if total else 0
+            got = 0
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                got += len(chunk)
+                if progress and total:
+                    try:
+                        progress(rel=os.path.basename(dst), got=got, total=total)
+                    except TypeError:
+                        pass
+        os.replace(tmp, dst)
+        return True, f'LFS 下载完成 {os.path.getsize(dst)} B'
+    except Exception as e:  # noqa: BLE001
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False, f'LFS 下载失败: {str(e)[:120]}'
+
+
+def _download_one_smart(url, dst, rel, progress=None):
+    """下载单个文件，自动适配 HF 直链 / GitHub 普通文件 / GitHub LFS 对象。
+
+    判定顺序：
+      ① 直接下载；落地是真实内容 → 完成
+      ② 落地是 LFS 指针 → 走 LFS batch 协议重下（GitHub 专属）
+      ③ 直接下载失败且是 GitHub → 试 media 端点（普通大文件）
+    """
+    ok, err = _download_one(url, dst, rel, progress)
+
+    if ok and _is_lfs_pointer(dst):
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        return _gh_lfs_download(url, dst, progress)
+
+    if not ok and 'github.com' in url:
+        media = _gh_media_url(url)
+        if media:
+            ok2, err2 = _download_one(media, dst, rel, progress)
+            if ok2 and not _is_lfs_pointer(dst):
+                return True, 'media 直链成功'
+            if ok2 and _is_lfs_pointer(dst):
+                try:
+                    os.unlink(dst)
+                except OSError:
+                    pass
+                return _gh_lfs_download(url, dst, progress)
+            return _gh_lfs_download(url, dst, progress)
+
+    return ok, err
+
+
+    # 成功但落地的是 LFS 指针 → 说明该文件在 git 里只是指针
+    if ok and _is_lfs_pointer(dst):
+        media = _gh_media_url(url)
+        if media:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+            ok2, err2 = _download_one(media, dst, rel, progress)
+            if ok2:
+                return True, f'LFS→media 直链成功'
+            return False, f'LFS 指针且 media 直链失败: {err2}'
+        return False, '拿到 LFS 指针但非 GitHub 源，无法转 media'
+
+    return ok, err
+
+
 def download_model(base_url=None, model_root=None, progress=None):
     """从 base_url 下载全部模型文件。
 
-    base_url 可以是：
-      · HuggingFace 风格目录（拼 /<file>）
-      · 本地 file:// 路径
-      · 内网镜像地址
+    base_url 支持三种风格，自动识别，无需调用方区分：
+
+      ① HuggingFace 风格目录   base/<file>
+         https://huggingface.co/<org>/<repo>/resolve/main
+         ⚠ 客户环境通常访问不到
+
+      ② GitHub 仓库目录风格     base/<file>，LFS 文件自动转 media 直链
+         https://github.com/aspnmy/glassbox-lib/raw/main/models/qwen3-embedding
+         ✅ 客户可用；默认源
+
+      ③ 本地 file:// 或内网镜像目录
+
+    判定依据：URL 里是否含 github.com —— 是则启用 LFS media 回退。
     """
     root = model_root or MODEL_ROOT
     base = (base_url or DEFAULT_MODEL_URL).rstrip('/')
+    is_github = 'github.com' in base
     logs = []
+    if is_github:
+        logs.append('源: GitHub（LFS 文件自动走 media 直链）')
     ok_count = 0
 
     for rel_key, rel in MODEL_FILES:
         dst = os.path.join(root, rel)
-        if os.path.exists(dst) and os.path.getsize(dst) > 0:
+        if os.path.exists(dst) and os.path.getsize(dst) > 0 \
+                and not _is_lfs_pointer(dst):
             logs.append(f'已存在，跳过: {rel}')
             ok_count += 1
             continue
 
         url = f'{base}/{rel_key}'
         logs.append(f'下载: {rel}')
-        ok, err = _download_one(url, dst, rel, progress)
+        ok, err = _download_one_smart(url, dst, rel, progress)
         if ok:
             ok_count += 1
             logs.append(f'  完成 {rel} ({os.path.getsize(dst)} B)')
@@ -297,6 +508,7 @@ def download_model(base_url=None, model_root=None, progress=None):
 
     logs.append(f'下载结果: {ok_count}/{len(MODEL_FILES)} 个文件')
     return complete, logs
+
 
 
 # ── 验证 ─────────────────────────────────────────────────
